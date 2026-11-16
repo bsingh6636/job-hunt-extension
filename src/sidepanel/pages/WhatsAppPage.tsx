@@ -112,7 +112,7 @@ export function WhatsAppPage({ activeTab }: Props) {
     } catch (err) {
       const message = (err as Error).message;
       setError(
-        /unknown collection/i.test(message)
+        /unknown collection|older version/i.test(message)
           ? 'The storage server is an older version without WhatsApp posts. Stop it (Ctrl+C) and run npm run server again.'
           : message,
       );

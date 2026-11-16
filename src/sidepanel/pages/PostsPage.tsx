@@ -81,6 +81,13 @@ export function PostsPage({ activeTab }: Props) {
       return;
     }
     try {
+      // A server started before `searches` existed answers /health but rejects every batch.
+      await searchesRepo.list();
+    } catch (err) {
+      setError((err as Error).message);
+      return;
+    }
+    try {
       const saved = await getSettings();
       let { extract } = saved;
       const wanted = Math.floor(Number(count));

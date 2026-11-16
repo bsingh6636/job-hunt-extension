@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../server/app.mjs';
 import { createSampleStore } from '../server/samples.mjs';
 import { createStore } from '../server/store.mjs';
+import { ApiRepository } from '../src/shared/storage/ApiRepository';
 
 let base = '';
 let app: ReturnType<typeof createApp>;
@@ -133,6 +134,12 @@ describe('local storage server', () => {
     ]);
     await json('DELETE', '/api/posts');
     await json('DELETE', '/api/searches');
+  });
+
+  it('tells the extension to restart a server that predates a collection', async () => {
+    const repo = new ApiRepository<{ id: string }>(base, 'notYetAdded');
+    await expect(repo.list()).rejects.toThrow(/older version without the "notYetAdded" collection.*npm run server again/);
+    await expect(repo.get('x')).rejects.toThrow(/older version/); // not "no such item"
   });
 
   it('answers CORS preflight', async () => {

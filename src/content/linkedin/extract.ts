@@ -52,6 +52,8 @@ export async function runExtraction(options: ExtractOptions, mode: ExtractMode, 
 
     const cards = findPostCards();
     const batch: ExtractedPost[] = [];
+    /** Session entries this batch overwrote, to restore if storing it fails. */
+    const before = new Map<string, number | undefined>();
     for (const card of cards) {
       const post = parsePostCard(card, { sourceUrl });
       if (!post) continue;
@@ -62,13 +64,23 @@ export async function runExtraction(options: ExtractOptions, mode: ExtractMode, 
       } else if (post.text.length <= previous) {
         continue; // already sent, not expanded since
       }
+      if (!before.has(post.id)) before.set(post.id, previous);
       session.sent.set(post.id, post.text.length);
       batch.push(post);
     }
 
     if (batch.length > 0) {
       idleRounds = 0;
-      stored += await deps.send(batch, sourceUrl);
+      try {
+        stored += await deps.send(batch, sourceUrl);
+      } catch (err) {
+        // Not stored: forget them, so Extract or More after the fix captures them again.
+        for (const [id, length] of before) {
+          if (length === undefined) session.sent.delete(id);
+          else session.sent.set(id, length);
+        }
+        throw err;
+      }
     } else {
       idleRounds++;
     }

@@ -47,6 +47,15 @@ describe('LinkedIn extraction loop', () => {
     expect(h.messages.at(-1)).toBe('Captured 2 of 2. Press More for the next 2.');
   });
 
+  it('a batch the background could not store stops the run and is captured again later', async () => {
+    const h = harness();
+    const failing = { ...h.deps, send: async () => Promise.reject(new Error('Could not store posts: older server')) };
+    await expect(runExtraction(options, 'fresh', failing)).rejects.toThrow('older server');
+    expect(h.deps.session.sent.size).toBe(0);
+    await runExtraction(options, 'more', h.deps); // after restarting the server
+    expect(h.authors()).toEqual(['Person 1', 'Person 2']);
+  });
+
   it('More continues with posts not captured yet, and stops when nothing new loads', async () => {
     const h = harness();
     await runExtraction(options, 'fresh', h.deps);

@@ -1,4 +1,4 @@
-import { onMessage, sendToRuntime } from '@shared/messages';
+import { isErrorResponse, onMessage, sendToRuntime } from '@shared/messages';
 import type { ExtractMode, ExtractOptions, ExtractProgress } from '@shared/types';
 import { log } from '@shared/utils/log';
 import { diagnosePage } from './diagnose';
@@ -34,7 +34,12 @@ async function run(options: ExtractOptions, mode: ExtractMode): Promise<void> {
       session,
       shouldStop: () => stopRequested,
       report,
-      send: async (posts, pageUrl) => (await sendToRuntime('POSTS_CAPTURED', { posts, pageUrl }))?.stored ?? posts.length,
+      send: async (posts, pageUrl) => {
+        const res: unknown = await sendToRuntime('POSTS_CAPTURED', { posts, pageUrl });
+        // A failed store (server down, or an older server) must stop the run, not count as stored.
+        if (isErrorResponse(res)) throw new Error(`Could not store posts: ${res.error}`);
+        return (res as { stored?: number } | undefined)?.stored ?? posts.length;
+      },
     });
   } catch (err) {
     log.error('extraction failed', err);

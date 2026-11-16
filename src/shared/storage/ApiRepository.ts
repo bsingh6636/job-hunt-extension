@@ -36,6 +36,13 @@ export class ApiRepository<T extends Entity> implements Repository<T> {
       } catch {
         /* ignore */
       }
+      // A server started before this collection was added: say how to fix it, and
+      // keep "(404)" out of the message so get() does not read it as "no such item".
+      if (res.status === 404 && /^unknown collection/.test(detail)) {
+        throw new Error(
+          `The storage server at ${this.baseUrl} is an older version without the "${this.collection}" collection. Stop it (Ctrl+C in its terminal) and run npm run server again.`,
+        );
+      }
       throw new Error(`Storage server ${init.method ?? 'GET'} ${path || '/'} failed (${res.status})${detail ? `: ${detail}` : ''}`);
     }
     return res.status === 204 ? (undefined as R) : ((await res.json()) as R);

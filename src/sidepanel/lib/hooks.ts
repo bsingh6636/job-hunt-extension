@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Repository, ValueStore } from '@shared/storage';
 import type { Entity } from '@shared/storage/Repository';
+import { log } from '@shared/utils/log';
 
 /** Live view of a repository collection. */
 export function useRepository<T extends Entity>(repo: Repository<T>): { items: T[]; loading: boolean; refresh: () => Promise<void> } {
@@ -11,7 +12,11 @@ export function useRepository<T extends Entity>(repo: Repository<T>): { items: T
     setLoading(false);
   }, [repo]);
   useEffect(() => {
-    void refresh();
+    // Server down or too old: the pages show why (status banner, Extract guard); do not throw into the console as uncaught.
+    refresh().catch((err: unknown) => {
+      log.warn('could not load a collection', err);
+      setLoading(false);
+    });
     return repo.subscribe((next) => setItems(next));
   }, [repo, refresh]);
   return { items, loading, refresh };
