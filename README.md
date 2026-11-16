@@ -87,13 +87,14 @@ Running autofill also records the application in the **Log** tab (company derive
 
 | Area | State as of 2026-11-13 |
 | --- | --- |
-| Build, type check, unit tests | Passing (`npm run build`, `npm test`, 79 tests incl. server round trip) |
+| Build, type check, unit tests | Type check and build pass (2026-11-16). `npm test` (79 tests incl. server round trip) passed on 2026-11-13; it needs **Node 22.5+** (`node:sqlite`, jsdom) and fails to start on Node 18 |
 | Local SQLite server | Built and tested (unit + smoke). `npm run server` |
 | Loaded in Chrome | **Working and verified.** Loaded in Chrome by Ayush; side panel, extraction runs, and storage all operational with no uncaught console errors. |
 | LinkedIn extraction on a live page | **Working on content search.** The store grew from 37 to 239, then to **714 posts across three searches** (MERN, React, RAG) on 2026-11-13 with URL deduplication (`searchIds`) and stale server restart guards functioning properly. Still open: post permalink extraction on pages without explicit post links (see Known limits); not yet tested on feed. |
 | WhatsApp group extraction | **Built 2026-11-13, not yet tried on a live page.** Written from WhatsApp Web's known markup (`data-id`, `data-pre-plain-text`, `span.selectable-text`); 20 unit tests on synthetic markup. First live run: `docs/LIVE_TEST.md` 2c, with Diagnose chat |
 | Greenhouse / Lever / Workday adapters | **Not yet verified** against real postings; written from each platform's known field ids |
 | Backend / sync | Not started (Phase 2) |
+| Gmail broker + MCP for AI agents | **In progress, not wired in (agent C).** Building blocks committed 2026-11-16: `server/config.mjs` (env settings), `crypto.mjs` (AES key for Gmail tokens, `master.key`), `secrets.mjs` (separate `secrets.sqlite`: Gmail accounts, hashed API keys, sessions, audit log, send caps), `auth.mjs` (per-agent `jh_` API keys with scopes, Host/Origin checks, dashboard cookie), `http.mjs` (shared HTTP helpers), `server/gmail/` (OAuth, Gmail REST client, MIME builder). `@modelcontextprotocol/sdk` added to dependencies. Not yet written: mail/MCP routes, wiring into `app.mjs`/`index.mjs`, extension API-key setting, `/app` dashboard, tests, `docs/GMAIL_SETUP.md`. The running server behaves exactly as before (no auth yet). Plan and file ownership: `AGENTS_COORDINATION.md` |
 | AI features | Hooks only, no model wired (Phase 3) |
 
 ---
@@ -299,6 +300,12 @@ job-hunt-extension/
 │   ├── app.mjs                   HTTP routes + CORS
 │   ├── store.mjs                 SQLite documents table + posts/searches/whatsapp_posts/applications views
 │   ├── samples.mjs               page sample files + browser index
+│   ├── config.mjs                Gmail broker (in progress): env settings, secrets folder
+│   ├── crypto.mjs                Gmail broker: token encryption, master.key, hashing
+│   ├── secrets.mjs               Gmail broker: secrets.sqlite (accounts, API keys, audit)
+│   ├── auth.mjs                  Gmail broker: API keys, scopes, Host/Origin checks
+│   ├── http.mjs                  shared send/readJson/redirect helpers
+│   ├── gmail/                    Gmail broker: oauth.mjs, client.mjs, mime.mjs
 │   └── data/                     git-ignored: jobhunt.sqlite, samples/
 ├── src/
 │   ├── shared/
@@ -496,6 +503,7 @@ The LinkedIn and WhatsApp fixtures are **synthetic**, built from each site's `se
 | 1d | Application log, fill reports, tests, docs | done |
 | 1e | WhatsApp group job posts (read-only extractor, own collection and tab, phone and experience parsing) | built, unverified live |
 | 2 | Remote backend (Express + Mongo or keep SQLite), auth, sync. `ApiRepository` already speaks the route shape; point it at the remote URL and add auth headers in `src/shared/storage/index.ts` | not started |
+| 2b | Gmail broker: 3-4 Gmail logins behind one local server, reached by AI agents over MCP (`/mcp`) or REST (`/api/mail/*`) with per-agent API keys and scopes, plus a web dashboard | in progress; server modules only, not wired |
 | 3 | AI: semantic field matching, post ranking and summaries, outreach drafts, profile extraction from the handoff | hooks only |
 
 ---
@@ -530,6 +538,7 @@ Call models from the Phase 2 backend, never from the extension with a raw API ke
 - **WhatsApp: senders behind LIDs** (`...@lid`, WhatsApp's phone-number privacy) have no number unless their name is one.
 - **WhatsApp: the job filter is a heuristic.** A referral request with three job words passes; a terse post may not. Turn off "store only job-like messages" in Settings to keep everything.
 - **No icons** are bundled yet; Chrome shows a default.
+- **Gmail broker is not usable yet.** Its server modules exist but no route loads them. When finished, its secrets (Gmail refresh tokens, `master.key`, API key hashes) live outside the repo in `~/.config/jobhunt` (`%LOCALAPPDATA%\jobhunt` on Windows, override with `JOBHUNT_SECRETS_DIR`), never in `server/data/`.
 
 ---
 
@@ -590,3 +599,4 @@ These apply to **every agent and every person** who edits this repository, inclu
 | 2026-11-13 | LinkedIn search URLs stored once: new `searches` collection (SQL view `searches`, browser key `collection:searches`, `SearchPage` type, `src/shared/searches.ts`); posts keep `searchIds[]` instead of `sourceUrl`/`sourceUrls`; `POSTS_CAPTURED` carries `pageUrl`; per-visit params (`sid`, `origin`, ...) removed so one search is one row. The first capture after the update migrates every stored post's URLs (dry run on a copy of the live DB: 239 posts, 2 searches, post JSON 597 KB -> 486 KB). CSV/JSON/text exports and the `posts` view resolve ids back to URLs. Posts tab: search filter with post counts and **open search** link. Coordination with the WhatsApp agent in `AGENTS_COORDINATION.md`. Tests: 77 (all agents). | Claude Opus 5.5 (Claude Code), requested by Ayush |
 | 2026-11-13 | Stale storage server handled: `ApiRepository` turns `404 unknown collection` into "older version, restart npm run server" (and `get()` no longer reads it as a missing item); the LinkedIn content script stops the run when `POSTS_CAPTURED` returns an error instead of counting the batch as stored, and forgets that batch from the page session so Extract/More retries it; Posts tab **Extract** checks the `searches` collection first; `useRepository` logs a failed first load instead of an uncaught error. Found because the running server predated `searches` and `whatsappPosts`. Troubleshooting row added. Tests: 79. | Claude Opus 5.5 (Claude Code), requested by Ayush |
 | 2026-11-13 | Live verification: LinkedIn extraction reached **714 posts across 3 searches** (MERN, React, RAG) in local SQLite. Handled stale storage server errors gracefully across all tabs and content scripts. Tests: 79. | Ayush & Antigravity |
+| 2026-11-16 | Gmail broker building blocks committed, not wired in: `server/{config,crypto,secrets,auth,http}.mjs`, `server/gmail/{oauth,client,mime}.mjs`, `@modelcontextprotocol/sdk` dependency. README Status, Roadmap (2b), Folder structure and Known limits updated with the current state; test row notes the Node 22.5+ requirement. | Claude Opus 5.5 (Claude Code), requested by Ayush |
