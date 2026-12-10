@@ -1,6 +1,8 @@
 import type { ExtractMode, ExtractOptions, ExtractProgress, ExtractedPost, FillReport, Profile, WhatsAppExtractOptions, WhatsAppPost } from './types';
 import type { DiagnoseReport } from '../content/linkedin/diagnose';
 import type { PageSample } from '../content/linkedin/sample';
+import type { LinkedInProfileSnapshot } from '../content/linkedin/profile';
+import type { ConnectionRow } from '../content/linkedin/connections';
 import type { WhatsAppDiagnoseReport } from '../content/whatsapp/diagnose';
 
 /**
@@ -19,6 +21,10 @@ export interface MessageMap {
   LINKEDIN_DIAGNOSE: { req: Record<string, never>; res: DiagnoseReport };
   /** Full sanitized HTML of <main> plus every post-id location; downloaded locally only. See content/linkedin/sample.ts. */
   LINKEDIN_SAMPLE: { req: { note: string }; res: PageSample };
+  /** Network tab: name, headline, company, degree and "Pending" state of the open profile page; null when it is not a profile. See content/linkedin/profile.ts. */
+  LINKEDIN_PROFILE_READ: { req: Record<string, never>; res: LinkedInProfileSnapshot | null };
+  /** Network tab daily review: the connection cards already on the connections page (no scrolling). See content/linkedin/connections.ts. */
+  LINKEDIN_CONNECTIONS_READ: { req: Record<string, never>; res: { rows: ConnectionRow[] } };
 
   // Any writer -> everyone: a collection changed (used when storage is the server, which cannot push).
   DATA_CHANGED: { req: { collection: string }; res: void };

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { browserLeftovers, moveBrowserDataToServer, type BrowserCollection } from '@shared/moveToServer';
 import { rematchAllPosts } from '@shared/posts';
 import { rematchAllWhatsApp } from '@shared/whatsapp';
 import { checkServer, getSettings, settingsStore } from '@shared/storage';
@@ -17,11 +18,36 @@ export function SettingsPage() {
   const [message, setMessage] = useState('');
   const [serverMsg, setServerMsg] = useState('');
   const [serverOk, setServerOk] = useState(false);
+  /** Rows the removed browser storage mode left in chrome.storage.local, per collection. */
+  const [leftovers, setLeftovers] = useState<Partial<Record<BrowserCollection, number>>>({});
+  const [moving, setMoving] = useState(false);
+  const [moveMsg, setMoveMsg] = useState('');
+  const [moveOk, setMoveOk] = useState(false);
+
+  useEffect(() => {
+    void browserLeftovers().then(setLeftovers);
+  }, []);
+
+  const moveToServer = async () => {
+    setMoving(true);
+    setMoveMsg('');
+    try {
+      const results = await moveBrowserDataToServer();
+      setMoveOk(true);
+      setMoveMsg(`Moved. ${results.map((r) => `${r.collection}: ${r.added} added, ${r.updated} merged`).join('; ')}. The browser copy is cleared.`);
+    } catch (err) {
+      setMoveOk(false);
+      setMoveMsg(`${(err as Error).message} Nothing was cleared from the browser for the collection that failed.`);
+    } finally {
+      setMoving(false);
+      setLeftovers(await browserLeftovers());
+    }
+  };
 
   const testServer = async () => {
     if (!form) return;
     try {
-      const health = await checkServer(form.storage.serverUrl);
+      const health = await checkServer(form.storage.serverUrl, form.storage.apiKey);
       setServerOk(true);
       setServerMsg(`OK. ${health.db}. ${Object.entries(health.counts).map(([k, v]) => `${k}: ${v}`).join(', ') || 'empty'}`);
     } catch (err) {
@@ -163,28 +189,53 @@ export function SettingsPage() {
       </div>
 
       <h3>Storage</h3>
-      <label className="check">
-        <input type="radio" name="storage" checked={form.storage.mode === 'server'} onChange={() => setForm({ ...form, storage: { ...form.storage, mode: 'server' } })} />
-        SQLite file on this laptop via the local server (run <code>npm run server</code>)
+      <p className="muted small">
+        All job data is stored in the SQLite file on this laptop through the local server (run <code>npm run server</code>). Nothing is stored in the browser.
+      </p>
+      <label className="field">
+        <span>Server URL</span>
+        <input type="url" value={form.storage.serverUrl} onChange={(e) => setForm({ ...form, storage: { ...form.storage, serverUrl: e.target.value } })} />
       </label>
-      <label className="check">
-        <input type="radio" name="storage" checked={form.storage.mode === 'browser'} onChange={() => setForm({ ...form, storage: { ...form.storage, mode: 'browser' } })} />
-        inside this browser (chrome.storage.local)
+      <label className="field">
+        <span>
+          API key (scopes jobs:read and jobs:write). Create one with <code>npm run keys -- create extension --scopes jobs:read,jobs:write</code> or in the
+          dashboard at /app. Press Save after pasting it.
+        </span>
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="jh_..."
+          value={form.storage.apiKey}
+          onChange={(e) => setForm({ ...form, storage: { ...form.storage, apiKey: e.target.value.trim() } })}
+        />
       </label>
-      {form.storage.mode === 'server' && (
-        <label className="field">
-          <span>Server URL</span>
-          <input type="url" value={form.storage.serverUrl} onChange={(e) => setForm({ ...form, storage: { ...form.storage, serverUrl: e.target.value } })} />
-        </label>
-      )}
       <div className="row">
         <button onClick={() => void testServer()}>Test connection</button>
         {serverMsg && <span className={serverOk ? 'success small' : 'error small'}>{serverMsg}</span>}
       </div>
       <p className="muted small">
-        LinkedIn posts, WhatsApp posts, applications and fill reports go to the selected storage. Profile and these settings always stay in the browser. Switching the
-        mode does not move data that is already stored, so pick one mode and keep it.
+        LinkedIn posts, searches, WhatsApp posts, contacts, applications and fill reports live on the server. Only your profile and these settings (server URL and
+        key) stay in the browser.
       </p>
+      {Object.keys(leftovers).length > 0 && (
+        <div className="status-bar error">
+          <div>
+            Data from the old browser storage mode is still in this browser:{' '}
+            {Object.entries(leftovers)
+              .map(([name, n]) => `${name} ${n}`)
+              .join(', ')}
+            . Move it to the server: new rows are added, rows the server already has are merged (the server keeps its status and notes), then the browser copy is
+            deleted.
+          </div>
+          <div className="row">
+            <button className="primary" onClick={() => void moveToServer()} disabled={moving}>
+              {moving ? 'Moving...' : 'Move to server'}
+            </button>
+          </div>
+        </div>
+      )}
+      {moveMsg && <div className={moveOk ? 'success small' : 'error small'}>{moveMsg}</div>}
     </div>
   );
 }

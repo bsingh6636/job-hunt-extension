@@ -22,11 +22,35 @@ export const DEFAULT_BROKER_SETTINGS = {
   defaultSendCap: 50,
   /** Put "AI/<key name>" on every message an agent sends, so Gmail shows who sent it. */
   labelSent: true,
+  /** How often watch.mjs asks Gmail for new mail, per account. 0 turns polling off. */
+  pollSeconds: 60,
+  /** alerts.mjs: alert after this many failed checks in a row for one account. */
+  alertAfterFailures: 3,
+  /** alerts.mjs: alert when an account has had no successful check for this long (while polling is on). */
+  alertStaleHours: 24,
+  /** backup.mjs: encrypted daily backups to keep per database. 0 turns backups off. */
+  backupKeep: 7,
+  /** schedule.mjs: move follow-ups that fall outside working hours (or on a weekend) to the next working hour. */
+  followupSnap: true,
+  /** schedule.mjs: working hours, server local time, Monday to Friday. */
+  workStartHour: 10,
+  workEndHour: 18,
 };
+
+/** Columns of scheduled_mail that schedule.mjs may change with scheduled.update(). */
+const SCHEDULED_COLUMNS = ['status', 'reason', 'attempts', 'last_error', 'due_at', 'send_at', 'sent_message_id', 'sent_at', 'thread_id', 'reply_to_message_id'];
+
+/** Notifications older than this are pruned. The scheduled-mail log is kept. */
+const NOTIFICATION_KEEP_DAYS = 180;
+
+/** Mail events older than this are pruned; they are notifications, not an archive. */
+const EVENT_KEEP_DAYS = 30;
 
 const iso = (d) => d.toISOString();
 const json = (v) => (v === undefined || v === null ? null : JSON.stringify(v));
 const parseJson = (s, fallback) => (s === null || s === undefined ? fallback : JSON.parse(s));
+/** For LIKE patterns with ESCAPE '\'. */
+const likeEscape = (s) => String(s).replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /**
  * @param {string} dbPath
@@ -86,6 +110,131 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       name  TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    -- A watch says "tell me when mail matching <query> arrives in <accounts>".
+    CREATE TABLE IF NOT EXISTS watches (
+      id             TEXT PRIMARY KEY,
+      name           TEXT NOT NULL,
+      accounts       TEXT NOT NULL,         -- JSON array of emails, ["*"] = all
+      query          TEXT,                  -- Gmail search syntax; empty = every new inbox message
+      webhook_url    TEXT,                  -- POSTed a JSON event; empty = event feed only
+      webhook_secret TEXT NOT NULL,         -- HMAC-SHA256 key for the X-Jobhunt-Signature header
+      enabled        INTEGER NOT NULL DEFAULT 1,
+      created_at     TEXT NOT NULL,
+      last_fired_at  TEXT
+    );
+    -- One row per (watch, message) match: the feed agents poll or stream.
+    CREATE TABLE IF NOT EXISTS mail_events (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      at          TEXT NOT NULL,
+      watch_id    TEXT NOT NULL,
+      watch_name  TEXT NOT NULL,
+      account     TEXT NOT NULL,
+      message_id  TEXT NOT NULL,
+      thread_id   TEXT,
+      sender      TEXT,
+      subject     TEXT,
+      snippet     TEXT,
+      received_at TEXT,
+      delivery    TEXT,                     -- null (no webhook) | ok | failed: <reason>
+      UNIQUE (watch_id, account, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS mail_events_at ON mail_events(at);
+    -- Other secrets (the Telegram bot token), sealed with crypto.mjs like refresh tokens.
+    CREATE TABLE IF NOT EXISTS sealed_values (
+      name       TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,             -- sealed, see crypto.mjs
+      updated_at TEXT NOT NULL
+    );
+    -- Scheduled mail and follow-ups (schedule.mjs). One row per mail; a sequence is
+    -- step 0 (the first mail, or "external" = a mail you sent yourself) plus its follow-ups.
+    CREATE TABLE IF NOT EXISTS scheduled_mail (
+      id                  TEXT PRIMARY KEY,
+      sequence_id         TEXT NOT NULL,
+      step                INTEGER NOT NULL,     -- 0 = first mail, 1.. = follow-ups
+      kind                TEXT NOT NULL,        -- send | reply | followup | external
+      key_id              TEXT,
+      key_name            TEXT,
+      via                 TEXT,                 -- rest | mcp | dashboard
+      account             TEXT NOT NULL,
+      to_addrs            TEXT,                 -- JSON array
+      cc_addrs            TEXT,
+      bcc_addrs           TEXT,
+      recipients          TEXT,                 -- JSON array of bare emails, for reply detection
+      subject             TEXT,
+      body                TEXT NOT NULL,        -- sealed {text, html}, see crypto.mjs
+      attachments         TEXT,                 -- JSON array of file names
+      reply_to_message_id TEXT,
+      thread_id           TEXT,
+      after_days          REAL,                 -- follow-ups: days after the step before was sent
+      stop_if             TEXT NOT NULL,        -- thread | sender | domain
+      status              TEXT NOT NULL,        -- waiting | scheduled | sending | retry | sent | cancelled | failed | unknown
+      reason              TEXT,
+      attempts            INTEGER NOT NULL DEFAULT 0,
+      last_error          TEXT,
+      send_at             TEXT,                 -- planned time
+      due_at              TEXT,                 -- next attempt
+      sent_message_id     TEXT,
+      sent_at             TEXT,
+      created_at          TEXT NOT NULL,
+      updated_at          TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_mail(status, due_at);
+    CREATE INDEX IF NOT EXISTS scheduled_seq ON scheduled_mail(sequence_id, step);
+    CREATE INDEX IF NOT EXISTS scheduled_sent ON scheduled_mail(account, sent_message_id);
+    -- Everything that happened to scheduled mail, for people and agents to query.
+    CREATE TABLE IF NOT EXISTS scheduled_log (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      at          TEXT NOT NULL,
+      mail_id     TEXT,
+      sequence_id TEXT NOT NULL,
+      account     TEXT,
+      event       TEXT NOT NULL,                -- created | sent | retry | failed | cancelled | replied | bounced | you_wrote | auto_reply_ignored | unknown | ...
+      detail      TEXT                          -- JSON
+    );
+    CREATE INDEX IF NOT EXISTS scheduled_log_seq ON scheduled_log(sequence_id, id);
+    -- Every notification sent (or meant to be sent), by channel: health | sent | replies | failures.
+    CREATE TABLE IF NOT EXISTS notifications (
+      id       INTEGER PRIMARY KEY AUTOINCREMENT,
+      at       TEXT NOT NULL,
+      channel  TEXT NOT NULL,
+      account  TEXT,
+      text     TEXT NOT NULL,
+      ref      TEXT,                            -- sequence id or other reference
+      delivery TEXT                             -- ok | off | not configured | failed: ...
+    );
+    CREATE INDEX IF NOT EXISTS notifications_channel ON notifications(channel, id);
+    -- Who you wrote to and who wrote to you, per account (contacted.mjs), so
+    -- "have I mailed this person?" is a DB lookup instead of a Gmail search per account.
+    CREATE TABLE IF NOT EXISTS contact_index (
+      account         TEXT NOT NULL,
+      email           TEXT NOT NULL,          -- the other person, lower-case bare address
+      direction       TEXT NOT NULL,          -- sent | received
+      first_at        TEXT NOT NULL,
+      last_at         TEXT NOT NULL,
+      count           INTEGER NOT NULL,
+      last_message_id TEXT,
+      last_thread_id  TEXT,
+      last_subject    TEXT,
+      PRIMARY KEY (account, email, direction)
+    );
+    CREATE INDEX IF NOT EXISTS contact_index_email ON contact_index(email);
+    -- Messages already counted, so the watcher, the backfill and live checks never count one twice.
+    CREATE TABLE IF NOT EXISTS contact_seen (
+      account    TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      PRIMARY KEY (account, message_id)
+    );
+    -- One-time Sent-folder backfill per account; next_page_token resumes it after a restart.
+    CREATE TABLE IF NOT EXISTS contact_backfill (
+      account         TEXT PRIMARY KEY,
+      status          TEXT NOT NULL,          -- running | done | failed
+      days            INTEGER NOT NULL,
+      next_page_token TEXT,
+      messages        INTEGER NOT NULL DEFAULT 0,
+      started_at      TEXT NOT NULL,
+      finished_at     TEXT,
+      error           TEXT
+    );
   `);
 
   const stmts = {
@@ -99,6 +248,25 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
     `),
     accountStatus: db.prepare('UPDATE gmail_accounts SET status = ?, last_error = ?, updated_at = ? WHERE email = ?'),
     accountTouch: db.prepare('UPDATE gmail_accounts SET last_used_at = ? WHERE email = ?'),
+    accountHistory: db.prepare('UPDATE gmail_accounts SET history_id = ? WHERE email = ?'),
+
+    watchInsert: db.prepare(`
+      INSERT INTO watches (id, name, accounts, query, webhook_url, webhook_secret, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    watchList: db.prepare('SELECT * FROM watches ORDER BY created_at'),
+    watchGet: db.prepare('SELECT * FROM watches WHERE id = ?'),
+    watchUpdate: db.prepare('UPDATE watches SET name = ?, accounts = ?, query = ?, webhook_url = ?, enabled = ? WHERE id = ?'),
+    watchFired: db.prepare('UPDATE watches SET last_fired_at = ? WHERE id = ?'),
+    watchDelete: db.prepare('DELETE FROM watches WHERE id = ?'),
+
+    eventInsert: db.prepare(`
+      INSERT OR IGNORE INTO mail_events (at, watch_id, watch_name, account, message_id, thread_id, sender, subject, snippet, received_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    eventGet: db.prepare('SELECT * FROM mail_events WHERE id = ?'),
+    eventDelivery: db.prepare('UPDATE mail_events SET delivery = ? WHERE id = ?'),
+    eventPrune: db.prepare('DELETE FROM mail_events WHERE at < ?'),
     accountRemove: db.prepare('DELETE FROM gmail_accounts WHERE email = ?'),
 
     keyInsert: db.prepare(`
@@ -126,9 +294,86 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       WHERE key_id = ? AND account = ? AND ok = 1 AND at >= ? AND action IN (${SEND_ACTIONS.map(() => '?').join(',')})
     `),
 
+    sealedGet: db.prepare('SELECT value FROM sealed_values WHERE name = ?'),
+    sealedSet: db.prepare('INSERT INTO sealed_values (name, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'),
+    sealedDelete: db.prepare('DELETE FROM sealed_values WHERE name = ?'),
+
     settingGet: db.prepare('SELECT value FROM settings WHERE name = ?'),
     settingSet: db.prepare('INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value'),
+
+    scheduledInsert: db.prepare(`
+      INSERT INTO scheduled_mail (id, sequence_id, step, kind, key_id, key_name, via, account, to_addrs, cc_addrs, bcc_addrs, recipients, subject, body, attachments,
+        reply_to_message_id, thread_id, after_days, stop_if, status, reason, send_at, due_at, sent_message_id, sent_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    scheduledGet: db.prepare('SELECT * FROM scheduled_mail WHERE id = ?'),
+    scheduledSequence: db.prepare('SELECT * FROM scheduled_mail WHERE sequence_id = ? ORDER BY step'),
+    scheduledDue: db.prepare("SELECT * FROM scheduled_mail WHERE status IN ('scheduled', 'retry') AND due_at <= ? ORDER BY due_at LIMIT ?"),
+    scheduledBySent: db.prepare('SELECT * FROM scheduled_mail WHERE account = ? AND sent_message_id = ?'),
+    scheduledByStatus: db.prepare('SELECT * FROM scheduled_mail WHERE status = ?'),
+    // Sequences with follow-ups still to go whose first mail is out: the ones a reply can stop.
+    scheduledActive: db.prepare(`
+      SELECT s0.* FROM scheduled_mail s0
+      WHERE s0.account = ? AND s0.step = 0 AND s0.status = 'sent'
+        AND EXISTS (SELECT 1 FROM scheduled_mail f WHERE f.sequence_id = s0.sequence_id AND f.step > 0 AND f.status IN ('waiting', 'scheduled', 'retry', 'sending'))
+    `),
+    scheduledOpenDuplicate: db.prepare(`
+      SELECT id FROM scheduled_mail WHERE account = ? AND step = 0 AND recipients = ? AND COALESCE(subject, '') = ? AND kind IN ('send', 'reply')
+        AND status IN ('scheduled', 'retry', 'sending') LIMIT 1
+    `),
+    scheduledFollowupDuplicate: db.prepare(`
+      SELECT s0.sequence_id FROM scheduled_mail s0 WHERE s0.account = ? AND s0.step = 0 AND s0.sent_message_id = ?
+        AND EXISTS (SELECT 1 FROM scheduled_mail f WHERE f.sequence_id = s0.sequence_id AND f.status IN ('waiting', 'scheduled', 'retry', 'sending')) LIMIT 1
+    `),
+    logInsert: db.prepare('INSERT INTO scheduled_log (at, mail_id, sequence_id, account, event, detail) VALUES (?, ?, ?, ?, ?, ?)'),
+    logSequence: db.prepare('SELECT * FROM scheduled_log WHERE sequence_id = ? ORDER BY id'),
+
+    notificationInsert: db.prepare('INSERT INTO notifications (at, channel, account, text, ref) VALUES (?, ?, ?, ?, ?)'),
+    notificationDelivery: db.prepare('UPDATE notifications SET delivery = ? WHERE id = ?'),
+    notificationPrune: db.prepare('DELETE FROM notifications WHERE at < ?'),
+
+    contactSeen: db.prepare('INSERT OR IGNORE INTO contact_seen (account, message_id) VALUES (?, ?)'),
+    // Keeps the earliest first_at and the latest message as "last", whatever order messages arrive in (backfill reads newest first).
+    contactUpsert: db.prepare(`
+      INSERT INTO contact_index (account, email, direction, first_at, last_at, count, last_message_id, last_thread_id, last_subject)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+      ON CONFLICT(account, email, direction) DO UPDATE SET
+        count = count + 1,
+        first_at = MIN(first_at, excluded.first_at),
+        last_message_id = CASE WHEN excluded.last_at >= last_at THEN excluded.last_message_id ELSE last_message_id END,
+        last_thread_id  = CASE WHEN excluded.last_at >= last_at THEN excluded.last_thread_id ELSE last_thread_id END,
+        last_subject    = CASE WHEN excluded.last_at >= last_at THEN excluded.last_subject ELSE last_subject END,
+        last_at = MAX(last_at, excluded.last_at)
+    `),
+    contactRemoveAccount: db.prepare('DELETE FROM contact_index WHERE account = ?'),
+    contactSeenRemoveAccount: db.prepare('DELETE FROM contact_seen WHERE account = ?'),
+    backfillGet: db.prepare('SELECT * FROM contact_backfill WHERE account = ?'),
+    backfillList: db.prepare('SELECT * FROM contact_backfill ORDER BY account'),
+    backfillStart: db.prepare(`
+      INSERT INTO contact_backfill (account, status, days, next_page_token, messages, started_at, finished_at, error)
+      VALUES (?, 'running', ?, NULL, 0, ?, NULL, NULL)
+      ON CONFLICT(account) DO UPDATE SET status = 'running', days = excluded.days, next_page_token = NULL, messages = 0,
+        started_at = excluded.started_at, finished_at = NULL, error = NULL
+    `),
+    backfillProgress: db.prepare('UPDATE contact_backfill SET next_page_token = ?, messages = messages + ? WHERE account = ?'),
+    backfillFinish: db.prepare('UPDATE contact_backfill SET status = ?, finished_at = ?, error = ?, next_page_token = CASE WHEN ? = \'done\' THEN NULL ELSE next_page_token END WHERE account = ?'),
+    backfillRemove: db.prepare('DELETE FROM contact_backfill WHERE account = ?'),
   };
+
+  const toBackfill = (r) =>
+    r && { account: r.account, status: r.status, days: r.days, nextPageToken: r.next_page_token, messages: r.messages, startedAt: r.started_at, finishedAt: r.finished_at, error: r.error };
+
+  const toContact = (r) => ({
+    account: r.account,
+    email: r.email,
+    direction: r.direction,
+    firstAt: r.first_at,
+    lastAt: r.last_at,
+    count: r.count,
+    lastMessageId: r.last_message_id,
+    lastThreadId: r.last_thread_id,
+    lastSubject: r.last_subject,
+  });
 
   const toAccount = (r) =>
     r && {
@@ -157,20 +402,292 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       revokedAt: r.revoked_at,
     };
 
+  const toWatch = (r) =>
+    r && {
+      id: r.id,
+      name: r.name,
+      accounts: parseJson(r.accounts, ['*']),
+      query: r.query ?? '',
+      webhookUrl: r.webhook_url ?? '',
+      webhookSecret: r.webhook_secret,
+      enabled: r.enabled === 1,
+      createdAt: r.created_at,
+      lastFiredAt: r.last_fired_at,
+    };
+
+  const toEvent = (r) =>
+    r && {
+      id: r.id,
+      at: r.at,
+      watchId: r.watch_id,
+      watchName: r.watch_name,
+      account: r.account,
+      messageId: r.message_id,
+      threadId: r.thread_id,
+      from: r.sender,
+      subject: r.subject,
+      snippet: r.snippet,
+      receivedAt: r.received_at,
+      delivery: r.delivery,
+    };
+
+  /** Raw row -> object. `body` stays sealed: schedule.mjs opens it only when it needs it. */
+  const toScheduled = (r) =>
+    r && {
+      id: r.id,
+      sequenceId: r.sequence_id,
+      step: r.step,
+      kind: r.kind,
+      keyId: r.key_id,
+      keyName: r.key_name,
+      via: r.via,
+      account: r.account,
+      to: parseJson(r.to_addrs, []),
+      cc: parseJson(r.cc_addrs, []),
+      bcc: parseJson(r.bcc_addrs, []),
+      recipients: parseJson(r.recipients, []),
+      subject: r.subject,
+      sealedBody: r.body,
+      attachments: parseJson(r.attachments, []),
+      replyToMessageId: r.reply_to_message_id,
+      threadId: r.thread_id,
+      afterDays: r.after_days,
+      stopIf: r.stop_if,
+      status: r.status,
+      reason: r.reason,
+      attempts: r.attempts,
+      lastError: r.last_error,
+      sendAt: r.send_at,
+      dueAt: r.due_at,
+      sentMessageId: r.sent_message_id,
+      sentAt: r.sent_at,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+
   return {
     path: dbPath,
+
+    /** Scheduled mail rows (schedule.mjs keeps the rules; this only stores). */
+    scheduled: {
+      /** Insert rows of one sequence in a single transaction. */
+      insertMany(rows) {
+        const t = iso(now());
+        db.exec('BEGIN');
+        try {
+          for (const r of rows) {
+            stmts.scheduledInsert.run(
+              r.id, r.sequenceId, r.step, r.kind, r.keyId ?? null, r.keyName ?? null, r.via ?? null, r.account,
+              json(r.to ?? []), json(r.cc ?? []), json(r.bcc ?? []), json(r.recipients ?? []), r.subject ?? null, r.sealedBody, json(r.attachments ?? []),
+              r.replyToMessageId ?? null, r.threadId ?? null, r.afterDays ?? null, r.stopIf, r.status, r.reason ?? null,
+              r.sendAt ?? null, r.dueAt ?? null, r.sentMessageId ?? null, r.sentAt ?? null, t, t,
+            );
+          }
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+      },
+      get: (id) => toScheduled(stmts.scheduledGet.get(id)),
+      sequence: (sequenceId) => stmts.scheduledSequence.all(sequenceId).map(toScheduled),
+      due: (atIso, limit = 20) => stmts.scheduledDue.all(atIso, limit).map(toScheduled),
+      bySentMessage: (account, messageId) => toScheduled(stmts.scheduledBySent.get(account, messageId)),
+      byStatus: (status) => stmts.scheduledByStatus.all(status).map(toScheduled),
+      /** Step-0 rows of sequences that still have follow-ups to send. */
+      activeSequences: (account) => stmts.scheduledActive.all(account).map(toScheduled),
+      openDuplicate: (account, recipients, subject) => stmts.scheduledOpenDuplicate.get(account, json(recipients), subject ?? '')?.id,
+      followupDuplicate: (account, messageId) => stmts.scheduledFollowupDuplicate.get(account, messageId)?.sequence_id,
+      /** Change some columns. Only SCHEDULED_COLUMNS; `onlyIfStatus` makes it a compare-and-set (returns false when the row moved on). */
+      update(id, patch, { onlyIfStatus } = {}) {
+        const cols = Object.keys(patch).filter((k) => SCHEDULED_COLUMNS.includes(k));
+        if (!cols.length) return false;
+        const set = [...cols.map((c) => `${c} = ?`), 'updated_at = ?'].join(', ');
+        const args = [...cols.map((c) => patch[c] ?? null), iso(now()), id];
+        let where = 'id = ?';
+        if (onlyIfStatus) {
+          const list = Array.isArray(onlyIfStatus) ? onlyIfStatus : [onlyIfStatus];
+          where += ` AND status IN (${list.map(() => '?').join(',')})`;
+          args.push(...list);
+        }
+        return db.prepare(`UPDATE scheduled_mail SET ${set} WHERE ${where}`).run(...args).changes > 0;
+      },
+      /** Newest first. */
+      /** @param {{ status?: string | string[], account?: string, accounts?: string[], sequenceId?: string, limit?: number }} [filters] */
+      list({ status, account, accounts, sequenceId, limit = 100 } = {}) {
+        const where = [];
+        const args = [];
+        const statuses = Array.isArray(status) ? status : status ? [status] : [];
+        if (statuses.length) (where.push(`status IN (${statuses.map(() => '?').join(',')})`), args.push(...statuses));
+        if (account) (where.push('account = ?'), args.push(account));
+        if (accounts && !accounts.includes('*')) (where.push(`account IN (${accounts.map(() => '?').join(',') || "''"})`), args.push(...accounts));
+        if (sequenceId) (where.push('sequence_id = ?'), args.push(sequenceId));
+        args.push(Math.min(Math.max(Number(limit) || 100, 1), 1000));
+        return db
+          .prepare(`SELECT * FROM scheduled_mail ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY COALESCE(sent_at, due_at, created_at) DESC, step DESC LIMIT ?`)
+          .all(...args)
+          .map(toScheduled);
+      },
+      counts: () => Object.fromEntries(db.prepare('SELECT status, COUNT(*) AS n FROM scheduled_mail GROUP BY status').all().map((r) => [r.status, r.n])),
+    },
+
+    /** What happened to scheduled mail. Append-only. */
+    scheduledLog: {
+      add: ({ mailId, sequenceId, account, event, detail }) => stmts.logInsert.run(iso(now()), mailId ?? null, sequenceId, account ?? null, event, json(detail)),
+      sequence: (sequenceId) => stmts.logSequence.all(sequenceId).map((r) => ({ id: r.id, at: r.at, mailId: r.mail_id, account: r.account, event: r.event, detail: parseJson(r.detail, null) })),
+      /** Newest first, across sequences. */
+      list({ after, account, accounts, event, limit = 100 } = {}) {
+        const where = [];
+        const args = [];
+        if (after) (where.push('id > ?'), args.push(Number(after)));
+        if (account) (where.push('account = ?'), args.push(account));
+        if (accounts && !accounts.includes('*')) (where.push(`account IN (${accounts.map(() => '?').join(',') || "''"})`), args.push(...accounts));
+        if (event) (where.push('event = ?'), args.push(event));
+        args.push(Math.min(Math.max(Number(limit) || 100, 1), 1000));
+        return db
+          .prepare(`SELECT * FROM scheduled_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`)
+          .all(...args)
+          .map((r) => ({ id: r.id, at: r.at, mailId: r.mail_id, sequenceId: r.sequence_id, account: r.account, event: r.event, detail: parseJson(r.detail, null) }));
+      },
+    },
+
+    /** Notification history by channel (notify.mjs). */
+    notifications: {
+      add({ channel, account, text, ref }) {
+        const r = stmts.notificationInsert.run(iso(now()), channel, account ?? null, text, ref ?? null);
+        return Number(r.lastInsertRowid);
+      },
+      setDelivery: (id, delivery) => stmts.notificationDelivery.run(delivery, id),
+      /** Newest first. `accounts` limits rows to those accounts (rows without an account need `includeGlobal`). */
+      list({ channel, after, before, accounts, includeGlobal = true, limit = 100 } = {}) {
+        const where = [];
+        const args = [];
+        if (channel) (where.push('channel = ?'), args.push(channel));
+        if (after) (where.push('id > ?'), args.push(Number(after)));
+        if (before) (where.push('id < ?'), args.push(Number(before)));
+        if (accounts && !accounts.includes('*')) {
+          where.push(`(account IN (${accounts.map(() => '?').join(',') || "''"})${includeGlobal ? ' OR account IS NULL' : ''})`);
+          args.push(...accounts);
+        } else if (!includeGlobal) where.push('account IS NOT NULL');
+        args.push(Math.min(Math.max(Number(limit) || 100, 1), 1000));
+        return db.prepare(`SELECT * FROM notifications ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args);
+      },
+      prune: () => stmts.notificationPrune.run(iso(new Date(now().getTime() - NOTIFICATION_KEEP_DAYS * 24 * 60 * 60 * 1000))).changes,
+    },
 
     accounts: {
       /** Without refresh tokens: safe to hand to the dashboard. */
       list: () => stmts.accountList.all().map((r) => ({ ...toAccount(r), refreshToken: undefined })),
       get: (email) => toAccount(stmts.accountGet.get(email)),
+      /** @param {{ email: string, refreshToken: string, scope?: string, historyId?: string }} account */
       save({ email, refreshToken, scope, historyId }) {
         const t = iso(now());
         stmts.accountUpsert.run(email, refreshToken, scope ?? null, historyId ?? null, t, t);
       },
+      /** @type {(email: string, status: string, error?: string | null) => unknown} */
       setStatus: (email, status, error = null) => stmts.accountStatus.run(status, error, iso(now()), email),
       touch: (email) => stmts.accountTouch.run(iso(now()), email),
+      /** Where watch.mjs resumes reading Gmail history for this account. */
+      setHistoryId: (email, historyId) => stmts.accountHistory.run(String(historyId), email),
       remove: (email) => stmts.accountRemove.run(email).changes,
+    },
+
+    /** Who each account wrote to / heard from (contacted.mjs decides what to record). */
+    contacts: {
+      /**
+       * Count one Gmail message once. `people` are the other parties; returns
+       * false (and changes nothing) when this message was recorded before.
+       * @param {string} account
+       * @param {{ messageId: string, threadId?: string, subject?: string, at: string, sent: string[], received: string[] }} m
+       */
+      record(account, { messageId, threadId, subject, at, sent, received }) {
+        db.exec('BEGIN');
+        try {
+          if (stmts.contactSeen.run(account, messageId).changes === 0) {
+            db.exec('COMMIT');
+            return false;
+          }
+          for (const [direction, list] of [['sent', sent], ['received', received]]) {
+            for (const email of new Set(list)) stmts.contactUpsert.run(account, email, direction, at, at, messageId, threadId ?? null, subject ?? null);
+          }
+          db.exec('COMMIT');
+          return true;
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+      },
+      /**
+       * Rows for these addresses and/or domains ("acme.com" matches its subdomains too).
+       * @param {{ emails?: string[], domains?: string[], accounts?: string[], since?: string }} q
+       */
+      find({ emails = [], domains = [], accounts, since } = {}) {
+        const who = [];
+        const args = [];
+        if (emails.length) (who.push(`email IN (${emails.map(() => '?').join(',')})`), args.push(...emails));
+        for (const d of domains) (who.push("(email LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')"), args.push(`%@${likeEscape(d)}`, `%.${likeEscape(d)}`));
+        if (!who.length) return [];
+        const where = [`(${who.join(' OR ')})`];
+        if (accounts) (where.push(`account IN (${accounts.map(() => '?').join(',') || "''"})`), args.push(...accounts));
+        if (since) (where.push('last_at >= ?'), args.push(since));
+        return db.prepare(`SELECT * FROM contact_index WHERE ${where.join(' AND ')} ORDER BY last_at DESC`).all(...args).map(toContact);
+      },
+      /** Forget an account (on disconnect). */
+      removeAccount(account) {
+        stmts.contactRemoveAccount.run(account);
+        stmts.contactSeenRemoveAccount.run(account);
+        stmts.backfillRemove.run(account);
+      },
+      /** Was this message recorded already? Saves a Gmail read for mail the server sent itself. */
+      seen: (account, messageId) => Boolean(db.prepare('SELECT 1 FROM contact_seen WHERE account = ? AND message_id = ?').get(account, messageId)),
+      counts: () => Object.fromEntries(db.prepare('SELECT account, COUNT(*) AS n FROM contact_index GROUP BY account').all().map((r) => [r.account, r.n])),
+      backfill: {
+        get: (account) => toBackfill(stmts.backfillGet.get(account)),
+        list: () => stmts.backfillList.all().map(toBackfill),
+        start: (account, days) => stmts.backfillStart.run(account, days, iso(now())),
+        progress: (account, nextPageToken, messages) => stmts.backfillProgress.run(nextPageToken ?? null, messages, account),
+        /** @type {(account: string, status: 'done' | 'failed', error?: string | null) => unknown} */
+        finish: (account, status, error = null) => stmts.backfillFinish.run(status, iso(now()), error, status, account),
+      },
+    },
+
+    watches: {
+      insert({ id, name, accounts, query, webhookUrl, webhookSecret, enabled = true }) {
+        stmts.watchInsert.run(id, name, json(accounts), query || null, webhookUrl || null, webhookSecret, enabled ? 1 : 0, iso(now()));
+        return toWatch(stmts.watchGet.get(id));
+      },
+      list: () => stmts.watchList.all().map(toWatch),
+      get: (id) => toWatch(stmts.watchGet.get(id)),
+      update(id, { name, accounts, query, webhookUrl, enabled }) {
+        stmts.watchUpdate.run(name, json(accounts), query || null, webhookUrl || null, enabled ? 1 : 0, id);
+        return toWatch(stmts.watchGet.get(id));
+      },
+      fired: (id) => stmts.watchFired.run(iso(now()), id),
+      remove: (id) => stmts.watchDelete.run(id).changes,
+    },
+
+    events: {
+      /** Returns the new event, or undefined when this watch already reported this message. */
+      add({ watchId, watchName, account, messageId, threadId, from, subject, snippet, receivedAt }) {
+        const r = stmts.eventInsert.run(iso(now()), watchId, watchName, account, messageId, threadId ?? null, from ?? null, subject ?? null, snippet ?? null, receivedAt ?? null);
+        return r.changes ? toEvent(stmts.eventGet.get(Number(r.lastInsertRowid))) : undefined;
+      },
+      setDelivery: (id, delivery) => stmts.eventDelivery.run(delivery, id),
+      /** Oldest first after `after` (an event id), so a poller can resume where it stopped. */
+      list({ after = 0, limit = 50, account, watchId } = {}) {
+        const where = ['id > ?'];
+        const args = [Number(after) || 0];
+        if (account) (where.push('account = ?'), args.push(account));
+        if (watchId) (where.push('watch_id = ?'), args.push(watchId));
+        args.push(Math.min(Math.max(Number(limit) || 50, 1), 500));
+        return db
+          .prepare(`SELECT * FROM mail_events WHERE ${where.join(' AND ')} ORDER BY id ASC LIMIT ?`)
+          .all(...args)
+          .map(toEvent);
+      },
+      /** Newest first, for the dashboard. */
+      recent: (limit = 50) => db.prepare('SELECT * FROM mail_events ORDER BY id DESC LIMIT ?').all(Math.min(Math.max(Number(limit) || 50, 1), 500)).map(toEvent),
+      prune: () => stmts.eventPrune.run(iso(new Date(now().getTime() - EVENT_KEEP_DAYS * 24 * 60 * 60 * 1000))).changes,
     },
 
     keys: {
@@ -205,6 +722,7 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
         stmts.auditInsert.run(iso(now()), keyId ?? null, keyName ?? null, via ?? null, account ?? null, action, target ?? null, ok ? 1 : 0, error ?? null, json(detail));
       },
       /** Newest first. Filters are exact matches; `before` is an audit id for paging. */
+      /** @param {{ limit?: number, keyId?: string, account?: string, action?: string, before?: string | number, okOnly?: boolean }} [filters] */
       list({ limit = 100, keyId, account, action, before, okOnly } = {}) {
         const where = [];
         const args = [];
@@ -228,6 +746,13 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       sendsSince(keyId, account, windowMs = 24 * 60 * 60 * 1000) {
         return stmts.sendsSince.get(keyId, account, iso(new Date(now().getTime() - windowMs)), ...SEND_ACTIONS).n;
       },
+    },
+
+    /** Sealed values by name. Callers seal and open (this store never sees the master key). */
+    sealed: {
+      get: (name) => stmts.sealedGet.get(name)?.value,
+      set: (name, sealedValue) => stmts.sealedSet.run(name, sealedValue, iso(now())),
+      remove: (name) => stmts.sealedDelete.run(name).changes,
     },
 
     settings: {

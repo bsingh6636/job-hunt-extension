@@ -152,6 +152,7 @@ export function createOAuth({ client, redirectUri, secrets, sealer, fetch: fetch
         // offline: still forget it locally
       }
       secrets.accounts.remove(email);
+      secrets.contacts.removeAccount(email); // its contacted index (contacted.mjs)
       accessTokens.delete(email);
       return { revoked };
     },

@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -19,13 +19,23 @@ export function safeEqual(a, b) {
 }
 
 /**
- * The 32-byte master key: from `envKey` (base64) if given, else `<dir>/master.key`,
- * created on first use. Losing this file means reconnecting every Gmail account.
+ * The 32-byte master key, from the first of:
+ *   1. `envKey` (JOBHUNT_MASTER_KEY, base64)
+ *   2. `keyFile` (JOBHUNT_MASTER_KEY_FILE, or a systemd credential), so on a VM
+ *      the key can live outside the data folder (see docs/GMAIL_SETUP.md)
+ *   3. `<dir>/master.key`, created on first use
+ * Losing the key means reconnecting every Gmail account and losing every backup.
  */
-export function loadMasterKey({ dir, envKey }) {
+/** @param {{ dir: string, envKey?: string, keyFile?: string }} opts */
+export function loadMasterKey({ dir, envKey, keyFile }) {
   if (envKey) {
     const key = Buffer.from(envKey, 'base64');
     if (key.length !== 32) throw new Error('JOBHUNT_MASTER_KEY must be 32 bytes, base64 encoded');
+    return key;
+  }
+  if (keyFile) {
+    const key = Buffer.from(readFileSync(keyFile, 'utf8').trim(), 'base64');
+    if (key.length !== 32) throw new Error(`${keyFile} is not a 32-byte base64 key`);
     return key;
   }
   const file = path.join(dir, 'master.key');
@@ -56,4 +66,33 @@ export function createSealer(key) {
       return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
     },
   };
+}
+
+/**
+ * A separate key for one purpose (e.g. "backup"), derived from the master key,
+ * so a bug in one use cannot be turned against another.
+ */
+export const deriveKey = (master, purpose) => Buffer.from(hkdfSync('sha256', master, Buffer.alloc(0), `jobhunt:${purpose}:v1`, 32));
+
+const FILE_MAGIC = Buffer.from('JHE1');
+
+/** Whole-file AES-256-GCM: "JHE1" | iv | tag | ciphertext. For backups. */
+export function sealBytes(key, plain) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(FILE_MAGIC);
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([FILE_MAGIC, iv, cipher.getAuthTag(), body]);
+}
+
+export function openBytes(key, sealed) {
+  if (sealed.length < 32 || !sealed.subarray(0, 4).equals(FILE_MAGIC)) throw new Error('not an encrypted Job Hunt file');
+  const decipher = createDecipheriv('aes-256-gcm', key, sealed.subarray(4, 16));
+  decipher.setAAD(FILE_MAGIC);
+  decipher.setAuthTag(sealed.subarray(16, 32));
+  try {
+    return Buffer.concat([decipher.update(sealed.subarray(32)), decipher.final()]);
+  } catch {
+    throw new Error('cannot decrypt: wrong master key or the file is damaged');
+  }
 }

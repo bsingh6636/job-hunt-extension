@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { postsRepo } from '@shared/storage';
+import { contactFromPost, mergeContact, setStage } from '@shared/contacts';
+import { contactsRepo, postsRepo } from '@shared/storage';
 import { POST_STATUSES, type ExtractedPost, type PostStatus } from '@shared/types';
 import { copyText, formatDate, postToText, type SearchIndex } from '../lib/export';
 import { useDebounced, useFlash } from '../lib/hooks';
@@ -24,6 +25,17 @@ export function PostCard({ post, searches }: Props) {
   const copy = async (text: string, what: string) => {
     await copyText(text);
     setFlash(`Copied ${what}`);
+  };
+
+  // Network tab: remember the author as someone you sent a connection request to, with this post as the source.
+  const canTrack = !!contactFromPost(post, '');
+  const requestSent = async () => {
+    const now = new Date().toISOString();
+    const fresh = contactFromPost(post, now);
+    if (!fresh) return;
+    const existing = await contactsRepo.get(fresh.id);
+    await contactsRepo.put(setStage(mergeContact(existing, fresh), 'requested', now));
+    setFlash('In Network as request sent');
   };
 
   const mailto = (email: string) => {
@@ -112,6 +124,11 @@ export function PostCard({ post, searches }: Props) {
         </select>
         <button onClick={() => void copy(postToText(post, searches), 'all details')}>Copy all</button>
         <button onClick={() => void copy(post.text, 'text')}>Copy text</button>
+        {canTrack && (
+          <button onClick={() => void requestSent()} title="Track the author in the Network tab until you message them">
+            Request sent
+          </button>
+        )}
         <button className="danger" onClick={remove}>
           Delete
         </button>

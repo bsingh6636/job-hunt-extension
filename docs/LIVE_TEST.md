@@ -9,7 +9,7 @@ cd projects/job-hunt-extension
 npm run server
 ```
 
-Leave it running. It prints the SQLite path and the samples folder. Open `http://127.0.0.1:4777/health` in a tab; it must return `{"ok":true,...,"samples":{...}}`. If `samples` is missing, an old server is still running: stop it with Ctrl+C and start it again.
+Leave it running. It prints the SQLite path and the samples folder. Open `http://127.0.0.1:4777/health` in a tab; it must return `{"ok":true,...,"samples":{...}}`. If `samples` is missing, an old server is still running: stop it with Ctrl+C and start it again. The extension needs an API key: run `npm run keys -- create extension --scopes jobs:read,jobs:write`, paste the key in the side panel under Settings > Storage > API key, press Save, then Test connection (it must say OK with counts).
 
 ## 1. Build and load
 
@@ -28,9 +28,10 @@ npm run build
    **PASTE** the whole diagnose JSON.
 5. Type a number in the posts box (e.g. 50) and press **Extract**. Then press **More (+20)** once and check it adds new posts instead of repeating the first ones.
    **PASTE** the status line (e.g. "Captured 37 posts on page") and the "N stored" count. Let it run until it stops by itself and **PASTE** the final line ("No more posts loaded", "Reached limit of N posts", "Stopped" or an error). Note whether a "Show more results" button was visible at the bottom when it stopped.
+   **If the LinkedIn page says "unusual search traffic … search activity on your account has been paused", stop the test here.** Press **Stop** if a run is going, do not reload or search again, and **PASTE** the time, the search, the posts number and how many Extract/More runs came before it. The panel does not detect this page (it may still say "Captured N of N"). Seen live on 2026-11-22 after an 18-post Extract; see README Known limits.
 6. Open DevTools (F12) on the LinkedIn tab, Console, filter `[JobHunt]`.
    **PASTE** any lines, especially errors.
-7. Check `http://127.0.0.1:4777/api/posts` shows a JSON array.
+7. Check `http://127.0.0.1:4777/api/posts` shows a JSON array. In a browser tab this needs a dashboard login at `/app` first (otherwise 401); from a terminal: `curl -H "Authorization: Bearer jh_..." http://127.0.0.1:4777/api/posts`.
    **PASTE** the first object (or "empty array").
 
 If posts were captured, check one card in the panel: author name present? text full (not cut at "...more")? emails found where the post shows one? For a video post, is the text the caption and not "Current Time 0:00 / Duration…"? **PASTE** yes/no for each.
@@ -62,6 +63,24 @@ Built 2026-11-13 from WhatsApp Web's known structure; never run on a live page y
 9. DevTools (F12) on the WhatsApp tab > Console, filter `[JobHunt]`. **PASTE** any errors.
 
 If step 2 shows "No chat open" or step 4 captures 0, the Diagnose JSON from step 3 is what the agent needs to fix `src/content/whatsapp/selectors.ts`. If the chat stops scrolling early, note whether WhatsApp showed a button about older messages on the phone, and its exact text.
+
+## 2d. Network tab (LinkedIn contacts)
+
+Built 2026-11-22; the profile reader has not seen a live profile page yet. Use your own account; the tab only reads the page.
+
+1. Reload the extension and **restart the storage server** (a server started before 2026-11-22 rejects `contacts`). Reload any open LinkedIn tab.
+2. Open a recruiter's profile (`linkedin.com/in/...`). The panel should switch to **Network** and show "This profile". **PASTE** yes/no for each: name right, headline right, company right, "id <slug>" matches the URL, degree shown (1st/2nd/3rd), "Pending" shown when you have a request pending to this person.
+3. Press **Save + request sent**. A contact card with stage *requested* replaces the form, and the person appears under **Follow up > Waiting for them to accept**. **PASTE** yes/no.
+4. Posts tab: on a post by a person (not a company page), press **Request sent**. Network should list the author as *requested* with a "from post" link. Press it again: still one card. **PASTE** yes/no.
+5. Open the profile of someone you are already connected with (1st). Save them, then check "LinkedIn shows 1st-degree" offers **Mark connected** if their stage is behind. **PASTE** yes/no.
+6. Daily review: open `https://www.linkedin.com/mynetwork/invite-connect/connections/` (do not scroll). The Network tab shows "Daily review: Read N connections on screen: A accepted your request, B new since <date>, ...". **PASTE** that line. Check two of the new people listed under **Follow up > New connections**: name and headline right? **PASTE** yes/no.
+7. If someone you marked *requested* has accepted, they should now be under **Accepted your request** with LinkedIn's date. **PASTE** yes/no (or "nobody accepted yet").
+8. Press **Read again** without changing anything: the line should report 0 accepted and 0 new (all known). **PASTE** yes/no.
+9. Details (Part 5A, built 2026-11-23; restart the server first): on a profile not yet saved, paste a post link into **Post to discuss**, type a **To discuss** line, tick **recruiter** and fill **Hiring for** and **Email**, then **Save**. The card shows "post to discuss: <topic>" (the link opens the post), the email as a link, and "created <day, time> · updated <day, time>". Press **edit**, empty **Email**, **Save**: the email line goes. **PASTE** yes/no.
+10. Companies (Part 5A.1): on a saved card with no company, type a company in **Add company** (suggestions appear once one company is stored) and press **Add**. Open another person at the same company, not yet saved: the **last: <company>** chip fills the company, and "This profile" lists the saved person with their post link; press **use** and **Save**. Both cards show the same post link, and All contacts > company menu lists the company with 2. A saved profile starts with "Saved <day, time> · <stage>". **PASTE** yes/no.
+11. Check `http://127.0.0.1:4777/api/contacts` (needs the key, or be logged in to the dashboard) or `SELECT * FROM contacts` returns the rows, with `post_url`, `topic`, `hiring_for`, `created` filled for the contact from step 9.
+
+If step 2 gets a field wrong, press **Posts > Save page sample** on that profile page (add a note naming the wrong field) and give the agent the sample; the fix goes in `PROFILE` in `src/content/linkedin/selectors.ts`.
 
 ## 3. Autofill
 

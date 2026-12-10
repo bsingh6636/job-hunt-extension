@@ -43,6 +43,7 @@ export class ApiRepository<T extends Entity> implements Repository<T> {
           `The storage server at ${this.baseUrl} is an older version without the "${this.collection}" collection. Stop it (Ctrl+C in its terminal) and run npm run server again.`,
         );
       }
+      if (res.status === 401 || res.status === 403) throw new Error(keyProblem(res.status, detail));
       throw new Error(`Storage server ${init.method ?? 'GET'} ${path || '/'} failed (${res.status})${detail ? `: ${detail}` : ''}`);
     }
     return res.status === 204 ? (undefined as R) : ((await res.json()) as R);
@@ -82,14 +83,40 @@ export class ApiRepository<T extends Entity> implements Repository<T> {
   }
 }
 
-/** Probe the server. Resolves with counts or throws a readable error. */
-export async function checkServer(baseUrl: string): Promise<{ db: string; counts: Record<string, number> }> {
+const CREATE_KEY = 'Create one with: npm run keys -- create extension --scopes jobs:read,jobs:write (or in the dashboard at /app, API keys) and paste it in Settings > Storage > API key.';
+
+/** Readable message for a 401/403 from the storage server. */
+export function keyProblem(status: number, detail = ''): string {
+  if (status === 401) return `The storage server needs an API key, and the one in Settings > Storage is missing or unknown. ${CREATE_KEY}`;
+  if (/scope/.test(detail)) return `The API key in Settings > Storage cannot do this (${detail.split(';')[0]}). ${CREATE_KEY}`;
+  return `The storage server refused the request (403)${detail ? `: ${detail}` : ''}`;
+}
+
+export interface ServerHealth {
+  db: string;
+  counts: Record<string, number>;
+  /** 'read-only' when the key has jobs:read but not jobs:write (nothing can be stored). */
+  key?: 'ok' | 'read-only';
+}
+
+/** Probe the server with the API key. Resolves with counts or throws a readable error. */
+export async function checkServer(baseUrl: string, apiKey = ''): Promise<ServerHealth> {
   let res: Response;
   try {
-    res = await fetch(`${baseUrl.replace(/\/$/, '')}/health`, { cache: 'no-store' });
+    res = await fetch(`${baseUrl.replace(/\/$/, '')}/health`, {
+      cache: 'no-store',
+      headers: apiKey.trim() ? { authorization: `Bearer ${apiKey.trim()}` } : {},
+    });
   } catch {
     throw new Error(`Storage server not reachable at ${baseUrl}. Start it with: npm run server`);
   }
+  if (res.status === 403) throw new Error(keyProblem(403, ((await res.json().catch(() => ({}))) as { error?: string }).error));
   if (!res.ok) throw new Error(`Storage server health check failed (${res.status})`);
-  return (await res.json()) as { db: string; counts: Record<string, number> };
+  const body = (await res.json()) as Partial<Omit<ServerHealth, 'key'>> & { key?: string; keyRequired?: boolean };
+  if (body.keyRequired && body.key === 'no-jobs-scope') {
+    throw new Error(`The API key in Settings > Storage has no jobs:read / jobs:write scope. ${CREATE_KEY}`);
+  }
+  if (body.keyRequired && body.key !== 'ok' && body.key !== 'read-only') throw new Error(keyProblem(401));
+  if (body.key === 'read-only') throw new Error(`The API key in Settings > Storage is read-only (jobs:read without jobs:write), so nothing can be stored. ${CREATE_KEY}`);
+  return { db: body.db ?? '', counts: body.counts ?? {}, key: body.key === 'ok' ? 'ok' : undefined };
 }

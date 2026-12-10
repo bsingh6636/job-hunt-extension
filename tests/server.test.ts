@@ -136,6 +136,47 @@ describe('local storage server', () => {
     await json('DELETE', '/api/searches');
   });
 
+  it('stores Network contacts with a readable contacts view', async () => {
+    const contact = {
+      id: 'li:jane-doe-12ab',
+      slug: 'jane-doe-12ab',
+      profileUrl: 'https://www.linkedin.com/in/jane-doe-12ab/',
+      name: 'Jane Doe',
+      headline: 'Talent Partner at Acme',
+      company: 'Acme',
+      recruiter: true,
+      stage: 'requested',
+      savedAt: '2026-11-20T10:00:00.000Z',
+      requestedAt: '2026-11-20T10:00:00.000Z',
+      sources: [{ kind: 'post', postId: 'activity:1', at: '2026-11-20T10:00:00.000Z' }],
+      postUrl: 'https://www.linkedin.com/feed/update/urn:li:activity:1/',
+      topic: 'referral',
+      hiringFor: 'Node.js',
+      updatedAt: '2026-11-20T10:00:00.000Z',
+    };
+    expect((await json('PUT', `/api/contacts/${encodeURIComponent(contact.id)}`, contact)).status).toBeLessThan(300);
+    expect((await json('GET', '/api/contacts')).body).toEqual([contact]);
+
+    const db = new DatabaseSync(store.path, { readOnly: true });
+    const row = db.prepare('SELECT name, company, recruiter, stage, profile_url, requested_at, connected_at, post_url, topic, hiring_for, email, created FROM contacts').get();
+    db.close();
+    expect({ ...row }).toEqual({
+      name: 'Jane Doe',
+      company: 'Acme',
+      recruiter: 1,
+      stage: 'requested',
+      profile_url: contact.profileUrl,
+      requested_at: contact.requestedAt,
+      connected_at: null,
+      post_url: contact.postUrl,
+      topic: 'referral',
+      hiring_for: 'Node.js',
+      email: null,
+      created: contact.savedAt, // no createdAt on the row: falls back to savedAt
+    });
+    expect((await json('DELETE', '/api/contacts')).body).toEqual({ removed: 1 });
+  });
+
   it('tells the extension to restart a server that predates a collection', async () => {
     const repo = new ApiRepository<{ id: string }>(base, 'notYetAdded');
     await expect(repo.list()).rejects.toThrow(/older version without the "notYetAdded" collection.*npm run server again/);

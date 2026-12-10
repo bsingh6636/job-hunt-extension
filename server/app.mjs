@@ -1,5 +1,24 @@
 import http from 'node:http';
+import { hasScope } from './auth.mjs';
+import { HttpError } from './http.mjs';
 import { isSampleId, samplesIndexHtml } from './samples.mjs';
+
+const KEY_HINT = 'create one with: npm run keys -- create extension --scopes jobs:read,jobs:write (or in the dashboard at /app), then paste it in the extension under Settings > Storage';
+
+/** Throws 401/403 unless the caller may use job data in this way. */
+function requireJobScope(auth, req, scope) {
+  const principal = auth.authenticate(req);
+  if (!principal) throw new HttpError(401, `job data needs an API key: ${KEY_HINT}`);
+  if (!hasScope(principal, scope)) throw new HttpError(403, `this API key lacks the "${scope}" scope; ${KEY_HINT}`);
+}
+
+/** What /health says about the caller's key, without failing. */
+function keyStatus(auth, req) {
+  const sent = /^Bearer\s+\S+$/i.test(req.headers.authorization ?? '');
+  const principal = auth.authenticate(req);
+  if (!principal) return sent ? 'unknown' : 'missing';
+  return hasScope(principal, 'jobs:write') ? 'ok' : hasScope(principal, 'jobs:read') ? 'read-only' : 'no-jobs-scope';
+}
 
 /**
  * Tiny HTTP API over the store. No framework, no dependencies.
@@ -22,19 +41,30 @@ import { isSampleId, samplesIndexHtml } from './samples.mjs';
  *   DELETE /samples/:id                  -> 204
  *
  * Collections are validated against ALLOWED so a typo cannot create junk.
- * CORS is wide open because the server binds to 127.0.0.1 only.
+ *
+ * Without `security` (tests, old setups) CORS is wide open. With it (what
+ * index.mjs passes): every request must carry one of our Host headers and,
+ * from a browser, an allowed Origin (our own pages or the extension), so other
+ * web pages cannot call this server; CORS echoes only that origin; and the
+ * Gmail broker routes (routes.mjs: /app, /api/mail, /api/admin, /mcp) run
+ * first. Job-data routes then need an API key (`Authorization: Bearer jh_...`)
+ * or a dashboard session: `jobs:read` for GET, `jobs:write` for changes
+ * (an `admin` key has both). Two things stay keyless: GET /health (it answers
+ * `ok` and how the caller's key looks; db path and counts only with
+ * `jobs:read`) and GET of saved page samples, which open as browser tabs and
+ * cannot send a header. Saving or deleting a sample needs `jobs:write`.
  */
-export const ALLOWED = new Set(['posts', 'searches', 'whatsappPosts', 'applications', 'fillReports']);
+export const ALLOWED = new Set(['posts', 'searches', 'whatsappPosts', 'contacts', 'applications', 'fillReports']);
 
 const CORS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET,PUT,POST,DELETE,OPTIONS',
+  'access-control-allow-methods': 'GET,PUT,POST,PATCH,DELETE,OPTIONS',
   'access-control-allow-headers': 'content-type,authorization',
   'access-control-max-age': '600',
 };
 
 function send(res, status, body) {
-  const headers = { ...CORS };
+  const headers = { ...(res.jhCors ?? CORS) };
   if (body === undefined) {
     res.writeHead(status, headers);
     res.end();
@@ -49,7 +79,7 @@ function send(res, status, body) {
 const PAGE_CSP = "script-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; form-action 'none'";
 
 function sendText(res, status, text, type, extra = {}) {
-  res.writeHead(status, { ...CORS, 'content-type': type, ...extra });
+  res.writeHead(status, { ...(res.jhCors ?? CORS), 'content-type': type, ...extra });
   res.end(text);
 }
 
@@ -100,21 +130,37 @@ function readJson(req) {
 
 /**
  * @param {ReturnType<typeof import('./store.mjs').createStore>} store
- * @param {{ log?: (line: string) => void, samples?: ReturnType<typeof import('./samples.mjs').createSampleStore> }} [options]
+ * @param {{
+ *   log?: (line: string) => void,
+ *   samples?: ReturnType<typeof import('./samples.mjs').createSampleStore>,
+ *   security?: { auth: ReturnType<typeof import('./auth.mjs').createAuth>, routes: ReturnType<typeof import('./routes.mjs').createRoutes> },
+ * }} [options]
  */
-export function createApp(store, { log = () => {}, samples } = {}) {
+export function createApp(store, { log = () => {}, samples, security } = {}) {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const method = req.method ?? 'GET';
     log(`${method} ${url.pathname}`);
 
     try {
+      if (security) {
+        // Throws 403 for a foreign Host or Origin; returns the origin to allow in CORS, if any.
+        const origin = security.auth.checkRequest(req);
+        res.jhCors = origin ? { ...CORS, 'access-control-allow-origin': origin, vary: 'Origin' } : {};
+        for (const [k, v] of Object.entries(res.jhCors)) res.setHeader(k, v);
+      }
       if (method === 'OPTIONS') return send(res, 204);
+      if (security && (await security.routes.handle(req, res, url, method))) return;
       if (url.pathname === '/health') {
-        return send(res, 200, { ok: true, db: store.path, counts: store.counts(), samples: samples ? { dir: samples.dir, count: samples.count() } : null });
+        const full = { ok: true, db: store.path, counts: store.counts(), samples: samples ? { dir: samples.dir, count: samples.count() } : null };
+        if (!security) return send(res, 200, full);
+        const key = keyStatus(security.auth, req);
+        if (key === 'ok' || key === 'read-only') return send(res, 200, { ...full, keyRequired: true, key });
+        return send(res, 200, { ok: true, keyRequired: true, key, samples: samples ? {} : null });
       }
       if (url.pathname === '/samples' || url.pathname.startsWith('/samples/') || url.pathname === '/samples.json') {
         if (!samples) return send(res, 404, { error: 'page samples are not enabled on this server' });
+        if (security && method !== 'GET') requireJobScope(security.auth, req, 'jobs:write');
         return await handleSamples(req, res, method, url.pathname, samples);
       }
 
@@ -123,6 +169,7 @@ export function createApp(store, { log = () => {}, samples } = {}) {
       const collection = match[1];
       const tail = match[2] ? decodeURIComponent(match[2]) : undefined;
       if (!ALLOWED.has(collection)) return send(res, 404, { error: `unknown collection "${collection}"` });
+      if (security) requireJobScope(security.auth, req, method === 'GET' ? 'jobs:read' : 'jobs:write');
 
       if (method === 'GET' && !tail) return send(res, 200, store.list(collection));
       if (method === 'GET') {
@@ -153,8 +200,10 @@ export function createApp(store, { log = () => {}, samples } = {}) {
 
       return send(res, 405, { error: 'method not allowed' });
     } catch (err) {
-      log(`error: ${err.message}`);
-      return send(res, 500, { error: err.message });
+      const status = Number.isInteger(err.status) ? err.status : 500;
+      log(`error ${status}: ${err.message}`);
+      if (res.headersSent) return res.end();
+      return send(res, status, { error: err.message });
     }
   });
 }

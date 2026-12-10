@@ -2,6 +2,8 @@
 
 Each hook is a plain async function with a no-op default, so wiring a model in is implementation, not redesign. Call the LLM from the Phase 2 backend, never from the extension with a raw API key.
 
+**Mail for agents (built).** AI agents can already read, draft, reply to, organize and send Gmail through the local server's Gmail broker: MCP at `http://127.0.0.1:4777/mcp` or REST `/api/mail/*`, each agent with its own scoped API key, plus new-mail notifications (event feed, SSE stream, webhooks) for automations. Start agents with `mail:read` + `mail:draft` so a person sends. See `AGENTS_MCP.md` and `GMAIL_SETUP.md`. Natural next hook: `draftOutreach` (below) creating a Gmail draft via `POST /api/mail/drafts`.
+
 ## 1. Semantic field matching (exists as a stub)
 
 `src/content/autofill/ai/semanticMatch.ts`

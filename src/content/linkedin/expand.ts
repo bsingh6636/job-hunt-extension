@@ -1,8 +1,22 @@
-import { isVisible, sleep } from '@shared/utils/dom';
+import { isVisible, pickPause, sleep } from '@shared/utils/dom';
 import { SEL, STRUCT } from './selectors';
 
-/** Click every "...more" toggle that has not been clicked yet. Returns how many were clicked. */
-export async function expandAll(root: ParentNode = document): Promise<number> {
+/** Toggles already clicked. Kept here, not as an attribute, so LinkedIn's DOM gets nothing extra. */
+const clickedToggles = new WeakSet<HTMLElement>();
+
+/** True if the toggle belongs to a text box whose full text is already in the DOM (only hidden by CSS). */
+function fullTextAlreadyInDom(toggle: HTMLElement): boolean {
+  return SEL.fullTextInDom.some((sel) => toggle.closest(sel) !== null);
+}
+
+/**
+ * Click every "...more" toggle that still hides text, once each, and return
+ * how many were clicked. Toggles inside `SEL.fullTextInDom` are never clicked:
+ * the full text is already in the page, and LinkedIn logs each click.
+ * The remaining clicks (older markup) are spaced by `gapMs()` so they do not
+ * arrive as one burst.
+ */
+export async function expandAll(root: ParentNode = document, gapMs: () => number = () => pickPause(400, 1200)): Promise<number> {
   const scope: ParentNode =
     (root as Node).nodeType === Node.DOCUMENT_NODE ? ((root as Document).querySelector(STRUCT.scope) ?? (root as Document).body) : root;
   const toggles = new Set<HTMLElement>();
@@ -25,12 +39,12 @@ export async function expandAll(root: ParentNode = document): Promise<number> {
 
   let clicked = 0;
   for (const toggle of toggles) {
-    if (!isVisible(toggle) || toggle.dataset.jhExpanded === '1') continue;
-    if (toggle.getAttribute('aria-expanded') === 'true') continue;
-    toggle.dataset.jhExpanded = '1';
+    if (clickedToggles.has(toggle) || !isVisible(toggle)) continue;
+    if (toggle.getAttribute('aria-expanded') === 'true' || fullTextAlreadyInDom(toggle)) continue;
+    if (clicked > 0) await sleep(gapMs());
+    clickedToggles.add(toggle);
     toggle.click();
     clicked++;
-    if (clicked % 10 === 0) await sleep(50);
   }
   if (clicked) await sleep(300);
   return clicked;

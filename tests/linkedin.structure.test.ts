@@ -158,10 +158,24 @@ describe('LinkedIn structural fallback (class-less markup)', () => {
     let moreClicks = 0;
     document.querySelector('header button')!.addEventListener('click', () => headerClicks++);
     document.querySelectorAll('._more').forEach((el) => el.addEventListener('click', () => moreClicks++));
-    expect(await expandAll(document)).toBe(3);
-    expect(await expandAll(document)).toBe(0);
+    const gaps: number[] = [];
+    const gap = () => (gaps.push(0), 0);
+    expect(await expandAll(document, gap)).toBe(3);
+    expect(await expandAll(document, gap)).toBe(0);
     expect(moreClicks).toBe(3);
     expect(headerClicks).toBe(0);
+    expect(gaps).toHaveLength(2); // a pause between clicks, none before the first
+    expect(document.body.innerHTML).not.toMatch(/data-jh/); // nothing written to LinkedIn's DOM
+  });
+
+  it('never clicks "… more" inside an expandable-text-box, whose full text is already in the DOM', async () => {
+    // Shape from the 2026-11-16 content-search sample: the button sits inside the box.
+    document.body.innerHTML = `<main><p><span data-testid="expandable-text-box">We are hiring a full stack developer.<br>Full JD here.
+      <button type="button" aria-hidden="true" data-testid="expandable-text-button"><span><span>…</span><span> more</span></span></button></span></p></main>`;
+    let clicks = 0;
+    document.querySelectorAll('button, span').forEach((el) => el.addEventListener('click', () => clicks++));
+    expect(await expandAll(document, () => 0)).toBe(0);
+    expect(clicks).toBe(0);
   });
 
   it('diagnose reports the structure strategy without leaking names or text', () => {

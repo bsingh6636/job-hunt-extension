@@ -58,6 +58,8 @@ export function PostsPage({ activeTab }: Props) {
   const [keyword, setKeyword] = useState<string | null>(null);
   /** A searches id, or 'all'. */
   const [search, setSearch] = useState('all');
+  /** Cards are hidden by default; the panel shows counts, and the list only on request. */
+  const [showList, setShowList] = useState(false);
 
   useEffect(() => onMessage({ LINKEDIN_EXTRACT_PROGRESS: ({ progress }) => setProgress(progress) }), []);
 
@@ -66,7 +68,7 @@ export function PostsPage({ activeTab }: Props) {
     refreshStatus();
     const timer = window.setInterval(refreshStatus, 10000);
     return () => window.clearInterval(timer);
-  }, [refreshStatus, settings?.storage.mode, settings?.storage.serverUrl]);
+  }, [refreshStatus, settings?.storage.serverUrl, settings?.storage.apiKey]);
 
   const onLinkedIn = isLinkedInUrl(activeTab?.url);
   const running = !!progress?.running && !progress.done;
@@ -151,6 +153,11 @@ export function PostsPage({ activeTab }: Props) {
   const withEmail = posts.filter((p) => p.emails.length > 0).length;
   const withLink = posts.filter((p) => p.links.length > 0).length;
   const withNeither = posts.filter(CONTACT_FILTERS.none.test).length;
+  const statusCounts = useMemo(() => {
+    const counts = new Map<PostStatus, number>();
+    for (const p of posts) counts.set(p.status, (counts.get(p.status) ?? 0) + 1);
+    return counts;
+  }, [posts]);
 
   /** Searches for the filter menu, most recently run first, with how many stored posts each found. */
   const searchMenu = useMemo(() => {
@@ -182,7 +189,7 @@ export function PostsPage({ activeTab }: Props) {
 
       {status && (
         <div className={status.ok ? 'status-bar' : 'status-bar error'}>
-          {status.ok ? status.message : `${status.message} (Settings tab to change storage mode)`}
+          {status.ok ? status.message : `${status.message} (Settings > Storage)`}
         </div>
       )}
 
@@ -271,7 +278,7 @@ export function PostsPage({ activeTab }: Props) {
         <select value={contact} onChange={(e) => setContact(e.target.value as ContactFilter)} style={{ width: 'auto' }}>
           {(Object.keys(CONTACT_FILTERS) as ContactFilter[]).map((k) => (
             <option key={k} value={k}>
-              {CONTACT_FILTERS[k].label}
+              {CONTACT_FILTERS[k].label} ({posts.filter(CONTACT_FILTERS[k].test).length})
             </option>
           ))}
         </select>
@@ -279,10 +286,10 @@ export function PostsPage({ activeTab }: Props) {
           <input type="checkbox" checked={hideExcluded} onChange={(e) => setHideExcluded(e.target.checked)} /> hide excluded
         </label>
         <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as PostStatus | 'all')} style={{ width: 'auto' }}>
-          <option value="all">all statuses</option>
+          <option value="all">all statuses ({posts.length})</option>
           {POST_STATUSES.map((s) => (
             <option key={s} value={s}>
-              {s}
+              {s} ({statusCounts.get(s) ?? 0})
             </option>
           ))}
         </select>
@@ -329,11 +336,19 @@ export function PostsPage({ activeTab }: Props) {
         {flash && <span className="success small">{flash}</span>}
       </div>
 
-      {filtered.length === 0 ? (
-        <p className="muted">No posts match.</p>
-      ) : (
-        filtered.map((p) => <PostCard key={p.id} post={p} searches={searchById} />)
-      )}
+      <div className="row">
+        <strong>{filtered.length} post(s) match the filters</strong>
+        <label className="check" title="List the matching posts as cards (needed for Request sent and per-post status)">
+          <input type="checkbox" checked={showList} onChange={(e) => setShowList(e.target.checked)} /> show posts
+        </label>
+      </div>
+
+      {showList &&
+        (filtered.length === 0 ? (
+          <p className="muted">No posts match.</p>
+        ) : (
+          filtered.map((p) => <PostCard key={p.id} post={p} searches={searchById} />)
+        ))}
     </div>
   );
 }

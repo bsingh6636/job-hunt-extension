@@ -90,6 +90,31 @@ export function createStore(dbPath) {
              created_at, updated_at
       FROM documents WHERE collection = 'whatsappPosts';
 
+    DROP VIEW IF EXISTS contacts;
+    CREATE VIEW contacts AS
+      SELECT id,
+             json_extract(data, '$.name')         AS name,
+             json_extract(data, '$.company')      AS company,
+             json_extract(data, '$.headline')     AS headline,
+             json_extract(data, '$.recruiter')    AS recruiter,
+             json_extract(data, '$.stage')        AS stage,
+             json_extract(data, '$.profileUrl')   AS profile_url,
+             json_extract(data, '$.savedAt')      AS saved_at,
+             json_extract(data, '$.requestedAt')  AS requested_at,
+             json_extract(data, '$.connectedAt')  AS connected_at,
+             json_extract(data, '$.messagedAt')   AS messaged_at,
+             json_extract(data, '$.repliedAt')    AS replied_at,
+             json_extract(data, '$.notes')        AS notes,
+             json_extract(data, '$.postUrl')      AS post_url,
+             json_extract(data, '$.topic')        AS topic,
+             json_extract(data, '$.email')        AS email,
+             json_extract(data, '$.phone')        AS phone,
+             json_extract(data, '$.hiringFor')    AS hiring_for,
+             json_extract(data, '$.location')     AS location,
+             COALESCE(json_extract(data, '$.createdAt'), json_extract(data, '$.savedAt')) AS created,
+             created_at, updated_at
+      FROM documents WHERE collection = 'contacts';
+
     CREATE VIEW IF NOT EXISTS applications AS
       SELECT id,
              json_extract(data, '$.company') AS company,

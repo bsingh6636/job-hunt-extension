@@ -84,6 +84,12 @@ export const SEL = {
     '.feed-shared-inline-show-more-text button',
     'button[aria-label*="see more" i]',
   ],
+  /**
+   * Text boxes that already hold the full post text, hidden only by CSS
+   * (content search, sample 2026-11-16: the "… more" button sits inside the
+   * box). "…more" toggles inside these are never clicked.
+   */
+  fullTextInDom: ['[data-testid="expandable-text-box"]', '[data-testid="expandable-text-button"]'],
   /** Fallback: any button whose visible text is a "more" toggle. */
   seeMoreTextPattern: /^(?:…|\.{3})?\s*(?:see\s+)?more\s*$/i,
 
@@ -150,3 +156,44 @@ export const INTERNAL_LINK_PATTERNS = [
   /^#/,
   /^javascript:/i,
 ];
+
+/**
+ * Profile pages (`/in/<slug>/`), read by profile.ts for the Network tab.
+ * Written 2026-11-22 from LinkedIn's long-standing top-card markup, NOT yet
+ * checked against a saved profile page: every field also has a class-free
+ * fallback (page title for the name, first text after the name for the
+ * headline, headline guess for the company), and the panel lets the user
+ * correct fields before saving. If a field comes out wrong, save a page
+ * sample on a profile page (Posts > Save page sample) and fix this block.
+ */
+export const PROFILE = {
+  /** The person's name. Fallback: the page title "Jane Doe | LinkedIn". */
+  name: ['main h1', 'h1'],
+  /** Headline right under the name. Fallback: first short text after the name. */
+  headline: ['main .text-body-medium.break-words', 'main [data-generated-suggestion-target]'],
+  /** Top-card button "Current company: Acme. Click to skip to experience card". */
+  currentCompany: '[aria-label^="Current company" i]',
+  currentCompanyLabel: /^current company:\s*(.+?)(?:\.\s*click\b.*)?$/i,
+  /** Connect button already pressed: LinkedIn shows "Pending" (aria-label "Pending, click to withdraw invitation sent to Jane"). */
+  pendingButton: /^pending\b/i,
+  /** Connection degree badge near the name. */
+  degree: /(?:^|[\s•·])(1st|2nd|3rd)\+?(?:\s+degree)?(?:[\s•·]|$)/i,
+  /** Text after the name that is not the headline (degree, pronouns, badges). */
+  notHeadline: /^(?:[\s•·|]*(?:1st|2nd|3rd\+?)(?:\s+degree connection)?[\s•·|]*|\(?(?:he|she|they)\/\w+\)?|verified|premium|·|•|-)$/i,
+} as const;
+
+/**
+ * Connections page (`/mynetwork/invite-connect/connections/`), read by
+ * connections.ts for the Network tab's daily review. Checked 2026-11-22
+ * against a saved copy of the page (1,440 cards, class-less markup): each
+ * card has componentkey="ConnectionCard_<n>-<slug>", a profile link holding
+ * <p>name</p> then the headline, and a sibling <p>Connected on November 16, 2026</p>.
+ * The list is sorted "Recently added" by default, so new people are on top.
+ */
+export const CONNECTIONS = {
+  /** One card per connection. "ConnectionCardProfileImage_..." does not match (no "_" right after "Card"). */
+  card: '[componentkey^="ConnectionCard_"]',
+  profileLink: 'a[href*="/in/"]',
+  /** "Connected on November 16, 2026". English UI only. */
+  connectedOn: /^connected on\s+(.+)$/i,
+} as const;

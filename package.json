@@ -6,7 +6,10 @@
   "description": "Chrome extension (MV3) for job-hunt workflows: ATS autofill and LinkedIn post/contact extraction",
   "scripts": {
     "dev": "vite",
-    "server": "node --no-warnings=ExperimentalWarning server/index.mjs",
+    "server": "node --no-warnings=ExperimentalWarning --env-file-if-exists=.env server/index.mjs",
+    "keys": "node --no-warnings=ExperimentalWarning server/cli.mjs",
+    "backup": "node --no-warnings=ExperimentalWarning server/backup-cli.mjs",
+    "discord": "node --no-warnings=ExperimentalWarning server/discord-cli.mjs",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

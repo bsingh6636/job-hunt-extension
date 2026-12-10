@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job Hunt Mail</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6677; --line: #e1e4ea;
+    --accent: #2457d6; --accent-text: #fff; --ok: #1d7a46; --ok-bg: #e3f4ea; --warn: #9a5b00; --warn-bg: #fff2d9;
+    --bad: #b42318; --bad-bg: #fde7e5; --code: #eef1f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1a1e26; --text: #e6e9ef; --muted: #9aa3b2; --line: #2b313c;
+      --accent: #6d95ff; --accent-text: #0d1220; --ok: #6fd39b; --ok-bg: #173325; --warn: #f2b65a; --warn-bg: #3a2c12;
+      --bad: #ff8a80; --bad-bg: #3d1c1a; --code: #232935;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 17px; margin: 0; }
+  nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  nav button { background: none; border: 0; color: var(--muted); padding: 6px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
+  nav button.on { background: var(--code); color: var(--text); font-weight: 600; }
+  main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 60px; }
+  section.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  p.hint, .muted { color: var(--muted); }
+  p.hint { margin: 4px 0 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+  td.actions { white-space: nowrap; text-align: right; }
+  button, .btn { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; text-decoration: none; display: inline-block; }
+  button.primary, .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=text], input[type=password], input[type=number], input[type=url], select, textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); width: 100%; }
+  label.field { display: block; margin-bottom: 10px; }
+  label.field > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 220px; }
+  .checks { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  .checks label { display: inline-flex; gap: 5px; align-items: center; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.bad { background: var(--bad-bg); color: var(--bad); }
+  code, pre { background: var(--code); border-radius: 5px; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { padding: 1px 5px; word-break: break-all; }
+  pre { padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 6px 0 12px; }
+  .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }
+  .banner.ok { background: var(--ok-bg); color: var(--ok); }
+  .banner.bad { background: var(--bad-bg); color: var(--bad); }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); }
+  .secret { background: var(--warn-bg); color: var(--warn); padding: 12px; border-radius: 8px; margin: 10px 0; }
+  .secret code { background: transparent; font-size: 13px; color: var(--text); }
+  #login { max-width: 420px; margin: 60px auto; }
+  .hidden { display: none !important; }
+  .event-subject { font-weight: 600; }
+  textarea { min-height: 90px; resize: vertical; }
+  .fu { border: 1px dashed var(--line); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+  .fu .row > label:first-child { flex: 0 0 130px; }
+  .seq-log { background: var(--code); border-radius: 8px; padding: 10px 12px; margin: 6px 0; font-size: 12.5px; }
+  .seq-log div { padding: 2px 0; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .chips button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  @media (max-width: 640px) {
+    header { flex-direction: column; align-items: flex-start; }
+    th:nth-child(n+4), td:nth-child(n+4):not(.actions) { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Job Hunt Mail</h1>
+  <nav id="nav" class="hidden">
+    <button data-tab="accounts" class="on">Accounts</button>
+    <button data-tab="scheduled">Scheduled</button>
+    <button data-tab="notify">Notifications</button>
+    <button data-tab="keys">API keys</button>
+    <button data-tab="connect">Connect agents</button>
+    <button data-tab="settings">Settings</button>
+    <button data-tab="audit">Audit log</button>
+    <button id="logout">Log out</button>
+  </nav>
+</header>
+<main>
+  <div id="banner"></div>
+
+  <section id="login" class="card hidden">
+    <h2>Log in</h2>
+    <p class="hint">Paste an API key that has the <code>admin</code> scope. The server prints one in its terminal on first start; <code>npm run keys -- create admin2 --scopes admin</code> makes another.</p>
+    <form id="login-form">
+      <label class="field"><span>Admin key</span><input type="password" name="key" autocomplete="off" placeholder="jh_..." required></label>
+      <button class="primary" type="submit">Log in</button>
+    </form>
+  </section>
+
+  <div id="app" class="hidden">
+    <div data-panel="accounts">
+      <section class="card">
+        <div class="row" style="align-items:center">
+          <div><h2 style="margin:0">Gmail accounts</h2><p class="hint" style="margin:0">Connect as many as you need. Reconnect when Google asks; disconnect revokes this app's access at Google.</p></div>
+          <div style="flex:0 0 auto"><a id="connect-btn" class="btn primary" href="/auth/google/start">+ Connect a Gmail account</a></div>
+        </div>
+        <div id="oauth-missing" class="banner warn hidden" style="margin-top:12px"></div>
+        <div id="accounts" style="margin-top:12px"></div>
+      </section>
+    </div>
+
+    <div data-panel="scheduled" class="hidden">
+      <section class="card">
+        <h2>Schedule a mail</h2>
+        <p class="hint">The server sends it at the time you pick (it must be running then; if it was off, it sends as soon as it starts). Follow-ups go in the same thread, only if nobody answered. A reply, a bounce, or you writing in the thread yourself stops them; out-of-office replies do not.</p>
+        <form id="sched-form">
+          <div class="row">
+            <label class="field"><span>From</span><select name="account" class="acct-select"></select></label>
+            <label class="field"><span>Send at (empty = now)</span><input type="datetime-local" name="sendAt"></label>
+          </div>
+          <div class="row">
+            <label class="field"><span>To</span><input type="text" name="to" required placeholder="HR Name &lt;hr@company.com&gt;"></label>
+            <label class="field"><span>Cc (optional)</span><input type="text" name="cc"></label>
+          </div>
+          <label class="field"><span>Subject</span><input type="text" name="subject" required maxlength="300"></label>
+          <label class="field"><span>Message</span><textarea name="text" required></textarea></label>
+          <div class="fus"></div>
+          <div class="row" style="align-items:flex-end">
+            <label class="field"><span>Stop follow-ups when mail arrives from</span>
+              <select name="stopIf">
+                <option value="domain">anyone at their company (free mail like gmail.com: only them)</option>
+                <option value="sender">only the people I wrote to</option>
+                <option value="thread">only a reply in this thread</option>
+              </select>
+            </label>
+            <div class="field" style="flex:0 0 auto"><button type="button" class="add-fu">+ Add follow-up</button></div>
+          </div>
+          <button class="primary" type="submit">Schedule</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Follow up a mail you already sent</h2>
+        <p class="hint">Find a mail in your Sent folder, then add follow-ups. They stop the same way when someone answers.</p>
+        <form id="find-sent-form" class="row" style="align-items:flex-end">
+          <label class="field"><span>From</span><select name="account" class="acct-select"></select></label>
+          <label class="field" style="flex:2 1 320px"><span>Gmail search in Sent</span><input type="text" name="q" placeholder="to:hr@company.com subject:application newer_than:30d"></label>
+          <div class="field" style="flex:0 0 auto"><button type="submit">Search</button></div>
+        </form>
+        <div id="sent-results"></div>
+        <form id="followup-form" class="hidden" style="margin-top:12px">
+          <p id="followup-target" class="hint"></p>
+          <div class="fus"></div>
+          <div class="row" style="align-items:flex-end">
+            <label class="field"><span>Stop follow-ups when mail arrives from</span>
+              <select name="stopIf">
+                <option value="domain">anyone at their company (free mail like gmail.com: only them)</option>
+                <option value="sender">only the people I wrote to</option>
+                <option value="thread">only a reply in this thread</option>
+              </select>
+            </label>
+            <div class="field" style="flex:0 0 auto"><button type="button" class="add-fu">+ Add follow-up</button></div>
+          </div>
+          <button class="primary" type="submit">Schedule follow-ups</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="row" style="align-items:center">
+          <div><h2 style="margin:0">Scheduled and sent</h2><p class="hint" id="sched-counts" style="margin:0"></p></div>
+          <div style="flex:0 0 auto;display:flex;gap:8px">
+            <select id="sched-filter">
+              <option value="open">Still to send</option>
+              <option value="sent">Sent</option>
+              <option value="cancelled">Stopped / cancelled</option>
+              <option value="failed,unknown">Failed / unknown</option>
+              <option value="">Everything</option>
+            </select>
+            <button id="sched-refresh">Refresh</button>
+          </div>
+        </div>
+        <div id="sched-list" style="margin-top:10px"></div>
+      </section>
+    </div>
+
+    <div data-panel="notify" class="hidden">
+      <section class="card">
+        <h2>Watches</h2>
+        <p class="hint">A watch reports new inbox mail that matches a Gmail search (for example <code>from:(greenhouse.io OR lever.co) OR subject:(interview OR offer)</code>). Each match shows up below, in the event stream for agents, and is POSTed to the webhook if you give one (Slack, Discord, n8n, Zapier, Make, ntfy work as-is).</p>
+        <div id="watches"></div>
+        <details style="margin-top:14px">
+          <summary style="cursor:pointer;font-weight:600">New watch</summary>
+          <form id="watch-form" style="margin-top:12px">
+            <div class="row">
+              <label class="field"><span>Name</span><input type="text" name="name" required maxlength="60" placeholder="Recruiter replies"></label>
+              <label class="field"><span>Webhook URL (optional)</span><input type="url" name="webhookUrl" placeholder="https://hooks.slack.com/... or http://127.0.0.1:5678/webhook/..."></label>
+            </div>
+            <label class="field"><span>Gmail search query (empty = every new inbox message)</span><input type="text" name="query" placeholder="subject:(interview OR application) -category:promotions"></label>
+            <div class="field"><span class="muted" style="font-size:12px">Accounts</span><div class="checks" id="watch-accounts"></div></div>
+            <button class="primary" type="submit">Create watch</button>
+          </form>
+        </details>
+        <div id="watch-secret"></div>
+      </section>
+      <section class="card">
+        <div class="row" style="align-items:center">
+          <div><h2 style="margin:0">Recent mail events</h2><p class="hint" id="watch-status" style="margin:0"></p></div>
+          <div style="flex:0 0 auto;display:flex;gap:8px;flex-wrap:wrap">
+            <button id="desktop-notify">Desktop notifications</button>
+            <button id="check-now">Check now</button>
+          </div>
+        </div>
+        <div id="events" style="margin-top:10px"></div>
+      </section>
+      <section class="card">
+        <h2>Notification log</h2>
+        <p class="hint">Everything the server told you, by channel. Each channel can go to its own Telegram chat or topic (Settings &gt; Telegram alerts &gt; Channels).</p>
+        <div class="chips" id="note-chips"></div>
+        <div id="notes"></div>
+      </section>
+    </div>
+
+    <div data-panel="keys" class="hidden">
+      <section class="card">
+        <h2>API keys</h2>
+        <p class="hint">One key per agent, workflow or script, so each can be limited and revoked on its own. Keys are stored only as a hash and shown once.</p>
+        <div id="new-key"></div>
+        <div id="keys"></div>
+        <details style="margin-top:14px">
+          <summary style="cursor:pointer;font-weight:600">New key</summary>
+          <form id="key-form" style="margin-top:12px">
+            <div class="row">
+              <label class="field"><span>Name (becomes Gmail label AI/&lt;name&gt; on what it sends)</span><input type="text" name="name" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,39}" placeholder="claude-code"></label>
+              <label class="field"><span>Daily send cap per account (empty = default)</span><input type="number" name="sendDailyCap" min="0" placeholder="default"></label>
+            </div>
+            <div class="field"><span class="muted" style="font-size:12px">Scopes</span><div class="checks" id="key-scopes"></div></div>
+            <div class="field"><span class="muted" style="font-size:12px">Accounts it may use</span><div class="checks" id="key-accounts"></div></div>
+            <div class="row">
+              <label class="field"><span>Only send to (comma list: @domain.com or exact emails; empty = anyone)</span><input type="text" name="allow"></label>
+              <label class="field"><span>Never send to</span><input type="text" name="block"></label>
+            </div>
+            <button class="primary" type="submit">Create key</button>
+          </form>
+        </details>
+      </section>
+    </div>
+
+    <div data-panel="connect" class="hidden">
+      <section class="card">
+        <h2>Use the mail API from agents and workflows</h2>
+        <p class="hint">Create a key under <b>API keys</b> first, then use it in one of these. Full reference: <code>docs/AGENTS_MCP.md</code>.</p>
+        <h3 style="font-size:14px">Claude Code (MCP)</h3>
+        <pre id="snip-mcp"></pre>
+        <h3 style="font-size:14px">REST (curl, n8n HTTP node, scripts)</h3>
+        <pre id="snip-rest"></pre>
+        <h3 style="font-size:14px">Wait for new mail (Server-Sent Events)</h3>
+        <pre id="snip-sse"></pre>
+      </section>
+    </div>
+
+    <div data-panel="settings" class="hidden">
+      <section class="card">
+        <h2>Settings</h2>
+        <form id="settings-form">
+          <label class="field" style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="sendPaused"> <span style="margin:0;font-size:14px;color:var(--text)">Pause all sending (reads and drafts keep working)</span></label>
+          <label class="field" style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="labelSent"> <span style="margin:0;font-size:14px;color:var(--text)">Label mail an agent sends with AI/&lt;key name&gt;</span></label>
+          <div class="row">
+            <label class="field"><span>Default daily send cap (per key, per account)</span><input type="number" name="defaultSendCap" min="0"></label>
+            <label class="field"><span>Check for new mail every N seconds (0 = off, min 15)</span><input type="number" name="pollSeconds" min="0"></label>
+          </div>
+          <div class="row">
+            <label class="field"><span>Alert after N failed checks in a row (0 = off)</span><input type="number" name="alertAfterFailures" min="0"></label>
+            <label class="field"><span>Alert after N hours with no successful check (0 = off)</span><input type="number" name="alertStaleHours" min="0"></label>
+            <label class="field"><span>Daily backups to keep per database (0 = off)</span><input type="number" name="backupKeep" min="0"></label>
+          </div>
+          <label class="field" style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="followupSnap"> <span style="margin:0;font-size:14px;color:var(--text)">Send follow-ups only Monday to Friday in working hours (server time)</span></label>
+          <div class="row">
+            <label class="field"><span>Working hours start (0-23)</span><input type="number" name="workStartHour" min="0" max="23"></label>
+            <label class="field"><span>Working hours end (1-24)</span><input type="number" name="workEndHour" min="1" max="24"></label>
+          </div>
+          <button class="primary" type="submit">Save</button>
+        </form>
+        <p class="hint" id="attach-info" style="margin-top:14px"></p>
+      </section>
+
+      <section class="card">
+        <h2>Telegram alerts</h2>
+        <p class="hint">The server messages you when Gmail checks keep failing, an account needs reconnecting, or a backup fails. Alerts name the account and the error, never mail content. 1) In Telegram, talk to @BotFather, send <code>/newbot</code>, copy the token. Use a new bot only for this server. 2) Paste it below and save. 3) Open your bot, press Start, then press <b>Find my chat id</b>.</p>
+        <p id="tg-status" class="hint"></p>
+        <form id="tg-form">
+          <div class="row">
+            <label class="field"><span>Bot token (kept encrypted, never shown again; empty = keep the saved one)</span><input type="password" name="botToken" autocomplete="off" spellcheck="false"></label>
+            <label class="field"><span>Chat id</span><input name="chatId" inputmode="numeric" autocomplete="off"></label>
+          </div>
+          <button class="primary" type="submit">Save</button>
+          <button type="button" id="tg-find">Find my chat id</button>
+          <button type="button" id="tg-test">Send test alert</button>
+          <button type="button" id="tg-remove">Remove</button>
+        </form>
+        <div id="tg-chats"></div>
+        <h3 style="font-size:14px;margin-top:16px">Channels</h3>
+        <p class="hint">Send each kind of message to its own place so they are easy to read: a separate chat, or a topic of a Telegram group with Topics turned on (add the bot to the group, post once in each topic, then <b>Find my chat id</b>). Empty chat id = the default chat above.</p>
+        <form id="tg-routes"></form>
+        <h3 style="font-size:14px;margin-top:16px">Recent alerts</h3>
+        <div id="alerts"></div>
+      </section>
+
+      <section class="card">
+        <h2>Discord</h2>
+        <p class="hint">Agents and scripts post to your Discord channel through this server: MCP tool <code>send_discord_message</code> or <code>POST /api/discord/send</code>, with an API key that has the <code>discord:send</code> scope. They never see the webhook URL. In Discord: channel settings &gt; Integrations &gt; Webhooks &gt; New Webhook &gt; Copy Webhook URL, then paste it below.</p>
+        <p id="dc-status" class="hint"></p>
+        <form id="dc-form">
+          <div class="row">
+            <label class="field"><span>Webhook URL (kept encrypted, never shown again)</span><input type="password" name="webhookUrl" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <button class="primary" type="submit">Save</button>
+          <button type="button" id="dc-test">Send test message</button>
+          <button type="button" id="dc-remove">Remove</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+          <div><h2 style="margin:0">Backups</h2><p class="hint" id="backup-info" style="margin:0"></p></div>
+          <button id="backup-now">Back up now</button>
+        </div>
+        <div id="backups"></div>
+      </section>
+    </div>
+
+    <div data-panel="audit" class="hidden">
+      <section class="card">
+        <h2>Audit log</h2>
+        <p class="hint">Every mail action and dashboard change, newest first.</p>
+        <div id="audit"></div>
+      </section>
+    </div>
+  </div>
+</main>
+<script src="/app/app.js"></script>
+</body>
+</html>

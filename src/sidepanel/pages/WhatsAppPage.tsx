@@ -77,7 +77,7 @@ export function WhatsAppPage({ activeTab }: Props) {
     refreshStatus();
     const timer = window.setInterval(refreshStatus, 10000);
     return () => window.clearInterval(timer);
-  }, [refreshStatus, settings?.storage.mode, settings?.storage.serverUrl]);
+  }, [refreshStatus, settings?.storage.serverUrl, settings?.storage.apiKey]);
 
   const onWhatsApp = isWhatsAppUrl(activeTab?.url);
   const running = !!progress?.running && !progress.done;
@@ -193,7 +193,7 @@ export function WhatsAppPage({ activeTab }: Props) {
 
       {status && (
         <div className={status.ok ? 'status-bar' : 'status-bar error'}>
-          {status.ok ? status.message : `${status.message} (Settings tab to change storage mode)`}
+          {status.ok ? status.message : `${status.message} (Settings > Storage)`}
         </div>
       )}
 

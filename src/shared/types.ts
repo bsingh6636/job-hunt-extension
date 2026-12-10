@@ -68,6 +68,65 @@ export interface SearchPage {
   lastSeenAt: string;
 }
 
+/**
+ * Where a person is in the outreach funnel. Automatic updates only move a
+ * contact forward (see setStage in src/shared/contacts.ts); the user can pick
+ * any stage by hand.
+ */
+export type ContactStage = 'saved' | 'requested' | 'connected' | 'messaged' | 'replied';
+export const CONTACT_STAGES: ContactStage[] = ['saved', 'requested', 'connected', 'messaged', 'replied'];
+
+/** Where a contact was found. `postId` points into `posts` when kind is "post". */
+export interface ContactSource {
+  kind: 'profile' | 'post' | 'connections';
+  url?: string;
+  postId?: string;
+  at: string;
+}
+
+/** A LinkedIn person in the `contacts` collection (Network tab). One row per profile. */
+export interface Contact {
+  /** "li:<slug>", slug = the public profile id from /in/<slug>/, decoded and lower-cased. */
+  id: string;
+  slug: string;
+  /** Canonical https://www.linkedin.com/in/<slug>/ */
+  profileUrl: string;
+  name: string;
+  headline?: string;
+  /** Current company: from the profile page, else guessed from the headline. Editable. */
+  company?: string;
+  /** Ticked by hand, or set when the headline looks like a recruiter's. */
+  recruiter: boolean;
+  stage: ContactStage;
+  savedAt: string;
+  requestedAt?: string;
+  connectedAt?: string;
+  messagedAt?: string;
+  repliedAt?: string;
+  /** "Dismiss" pressed on a new connection you do not plan to message: hidden from the follow-up lists. */
+  dismissedAt?: string;
+  /** Newest first, at most 20, no repeats. */
+  sources: ContactSource[];
+  notes?: string;
+  /** When the row was first stored. Rows from before 2026-11-23 have none: use savedAt. */
+  createdAt?: string;
+  /** The post you want to discuss with them (clean link, see cleanLink). */
+  postUrl?: string;
+  /** What to discuss ("referral for SDE-2"). */
+  topic?: string;
+  email?: string;
+  /** As typed. */
+  phone?: string;
+  /** Roles they hire for. */
+  hiringFor?: string;
+  location?: string;
+  updatedAt: string;
+}
+
+/** Optional contact fields typed by hand (Part 5A). A fresh non-empty value wins on merge. */
+export const CONTACT_DETAIL_FIELDS = ['postUrl', 'topic', 'email', 'phone', 'hiringFor', 'location'] as const;
+export type ContactDetailField = (typeof CONTACT_DETAIL_FIELDS)[number];
+
 export type PostStatus = 'new' | 'reviewed' | 'contacted' | 'ignored';
 export const POST_STATUSES: PostStatus[] = ['new', 'reviewed', 'contacted', 'ignored'];
 
@@ -218,11 +277,13 @@ export interface Settings {
   whatsapp: WhatsAppExtractOptions;
   autofill: { fillEmptyOnly: boolean; highlight: boolean };
   /**
-   * Where posts, applications and fill reports live.
-   * 'server' = the local SQLite server (server/index.mjs) on this laptop.
-   * 'browser' = chrome.storage.local (no setup, but data stays inside Chrome).
+   * The local SQLite server (server/index.mjs) that holds all job data
+   * (posts, searches, WhatsApp posts, contacts, applications, fill reports).
+   * There is no browser storage mode any more; a `mode` left in old saved
+   * settings is ignored. apiKey: the server's API key ("jh_...", scopes jobs:read + jobs:write),
+   * sent as `Authorization: Bearer`. The server refuses job data without it.
    */
-  storage: { mode: 'server' | 'browser'; serverUrl: string };
+  storage: { serverUrl: string; apiKey: string };
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -255,5 +316,5 @@ export const DEFAULT_SETTINGS: Settings = {
     expand: true,
   },
   autofill: { fillEmptyOnly: true, highlight: true },
-  storage: { mode: 'server', serverUrl: 'http://127.0.0.1:4777' },
+  storage: { serverUrl: 'http://127.0.0.1:4777', apiKey: '' },
 };

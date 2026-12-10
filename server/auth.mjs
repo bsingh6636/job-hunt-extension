@@ -19,7 +19,7 @@ import { HttpError, cookies } from './http.mjs';
  * page you visit from calling 127.0.0.1:4777).
  */
 
-export const SCOPES = ['jobs:read', 'jobs:write', 'mail:read', 'mail:draft', 'mail:send', 'mail:organize', 'admin'];
+export const SCOPES = ['jobs:read', 'jobs:write', 'mail:read', 'mail:draft', 'mail:send', 'mail:organize', 'discord:send', 'admin'];
 export const SCOPE_HELP = {
   'jobs:read': 'read LinkedIn/WhatsApp posts, searches, applications',
   'jobs:write': 'store and edit job data (the extension needs this)',
@@ -27,6 +27,7 @@ export const SCOPE_HELP = {
   'mail:draft': 'create and edit drafts, draft replies',
   'mail:send': 'send mail and drafts (daily cap applies)',
   'mail:organize': 'labels, archive, read/unread, trash',
+  'discord:send': 'post messages to your Discord channel (webhook set up in Settings)',
   admin: 'everything above, plus the dashboard: accounts, keys, audit, settings',
 };
 export const SESSION_COOKIE = 'jh_session';

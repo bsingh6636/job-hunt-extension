@@ -5,6 +5,8 @@ import { diagnosePage } from './diagnose';
 import { runExtraction, type PageSession } from './extract';
 import { capturePageSample } from './sample';
 import { findPostCards } from './parse';
+import { readProfile } from './profile';
+import { readConnections } from './connections';
 
 /**
  * LinkedIn content script. Does nothing until the side panel sends
@@ -58,6 +60,8 @@ onMessage({
     return report;
   },
   LINKEDIN_SAMPLE: ({ note }) => capturePageSample(document, note),
+  LINKEDIN_PROFILE_READ: () => readProfile(document, location.href),
+  LINKEDIN_CONNECTIONS_READ: () => ({ rows: readConnections(document) }),
   LINKEDIN_EXTRACT_START: ({ options, mode }) => {
     if (running) return { started: false, reason: 'Already running' };
     void run(options, mode ?? 'fresh');

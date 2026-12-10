@@ -9,3 +9,6 @@ exports/
 
 # SQLite data written by the local server
 server/data/
+
+# Local server settings (npm run server loads .env)
+.env

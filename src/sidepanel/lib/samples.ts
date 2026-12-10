@@ -1,4 +1,4 @@
-import { getSettings } from '@shared/storage';
+import { getSettings, keyProblem, serverKey } from '@shared/storage';
 import type { PageSample } from '../../content/linkedin/sample';
 import { download, stamp } from './export';
 
@@ -29,11 +29,16 @@ export async function saveSample(sample: PageSample): Promise<SavedSample> {
   const base = await serverBase();
   const { html, htmlBytes, ...meta } = sample;
   try {
+    const key = await serverKey();
     const res = await fetch(`${base}/samples`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
       body: JSON.stringify({ meta, html }),
     });
+    if (res.status === 401 || res.status === 403) {
+      const detail = ((await res.json().catch(() => ({}))) as { error?: string }).error;
+      throw new Error(keyProblem(res.status, detail));
+    }
     if (!res.ok) throw new Error(`server answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const saved = (await res.json()) as { id: string; htmlFile: string; viewUrl: string; detailsUrl: string; indexUrl: string };
     return {

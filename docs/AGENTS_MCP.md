@@ -1,0 +1,222 @@
+# Mail for agents, workflows and scripts
+
+How AI agents (Claude Code, other MCP clients), workflow tools (n8n, Zapier, Make) and your own scripts use the connected Gmail accounts. For setup, see [GMAIL_SETUP.md](GMAIL_SETUP.md).
+
+Every call needs an API key from the dashboard (**API keys**), sent as `Authorization: Bearer jh_...`. A key works only within its scopes and accounts. Sends also check the key's daily cap, its recipient rules and the global pause switch. Every call is written to the audit log.
+
+`account` is the Gmail address to act on. You can leave it out when the key can use exactly one connected account.
+
+## MCP (Claude Code and other agents)
+
+Endpoint: `POST http://127.0.0.1:4777/mcp` (Streamable HTTP, stateless).
+
+```bash
+claude mcp add --transport http jobhunt-mail http://127.0.0.1:4777/mcp --header "Authorization: Bearer jh_YOUR_KEY"
+```
+
+The agent sees only the tools its key allows:
+
+| Tool | Scope | Purpose |
+| --- | --- | --- |
+| `list_accounts` | mail:read | Accounts this key may use, with status |
+| `search_mail` | mail:read | Gmail search syntax; headers and snippets |
+| `read_message` | mail:read | Headers, plain-text body, attachment list |
+| `read_thread` | mail:read | The whole conversation |
+| `list_labels` | mail:read | |
+| `list_mail_events` | mail:read | New-mail notifications (pass `after` = last id seen) |
+| `create_draft` | mail:draft | New draft |
+| `reply` | mail:draft (+ mail:send when `send: true`) | Reply in the thread like Gmail's Reply (original quoted); draft by default |
+| `send_mail` | mail:send | Send now |
+| `send_draft` | mail:send | Send an existing draft |
+| `modify_messages` | mail:organize | markRead, markUnread, archive, star, unstar, addLabels (created if missing), removeLabels |
+| `trash_message` | mail:organize | To Trash (recoverable for 30 days) |
+| `schedule_mail` | mail:send | Send later, with follow-ups that stop when they answer |
+| `schedule_followup` | mail:send | Follow-ups for a mail you already sent (find it with `search_mail` "in:sent ...") |
+| `list_scheduled` | mail:read | Scheduled rows; `status: open` = still to send |
+| `get_scheduled` | mail:read | One sequence with its text and full log |
+| `scheduled_history` | mail:read | The log across sequences (pass `after` = last id seen) |
+| `cancel_scheduled` | mail:send | Cancel a sequence, or one follow-up and the later ones |
+| `send_scheduled_now` | mail:send | Send now (follow-ups still check for a reply first) |
+| `list_notifications` | mail:read | What the server told you, by channel |
+| `send_discord_message` | discord:send | Post to your Discord channel (`content`, optional `username`, `silent`); see [Discord](#discord) |
+| `discord_status` | discord:send | Set up or not, webhook name, last error (never the URL) |
+
+Example prompts:
+
+- "Email hr@acme.com about the Node.js role tomorrow at 10:00 IST, follow up after 5 days and again after 7 if they do not answer."
+- "Find my sent mail to talent@globex.com from last week and follow up in 3 days."
+- "What happened with my scheduled mails since yesterday?" (the agent calls `scheduled_history` / `list_notifications`)
+- "Check jobhunt-mail for unread recruiter mail from the last 2 days across all my accounts, summarise each, and draft polite replies to interview requests."
+
+## How mail is written
+
+Mail must read as if you typed it in Gmail. The server enforces this for every send, reply, draft and scheduled mail (`server/gmail/humanize.mjs`):
+
+- em and en dashes become commas (ranges become `2-5`); `--` used as a dash too
+- markdown is removed: `**bold**`, `*italic*`, `` `code` ``, `# headings`; `*` and `•` bullets become `- `; `[text](url)` becomes `text (url)`
+- curly quotes become straight, `…` becomes `...`, non-breaking and zero-width spaces are removed (they break copy and paste)
+- a literal `\n` becomes a line break; paragraphs hard-wrapped at a fixed width are joined back into one line
+- each mail gets a plain-text part and a Gmail-like HTML part
+- a reply quotes the original under your text, exactly like Gmail: `On Thu, Nov 27, 2026 at 10:15 AM Priya <priya@acme.com> wrote:` and the quoted lines (`quote: false` to leave it out). The server adds this once, from the original's own HTML (sanitized), so earlier replies stay nested quote bars as in Gmail; never paste the earlier mail into `text` yourself. Old mail whose quote is flat `>` lines is rebuilt as nested quote bars too
+- mail goes out from `Your Name <you@gmail.com>` (the Gmail send-as name, else the name on mail you sent from Gmail), not a bare address
+
+`exact: true` sends the text untouched. Agents should still write plainly (short paragraphs, one blank line between them, no subject line or quoted original in `text`); the MCP tool descriptions say so.
+
+## Scheduled mail and follow-ups
+
+```json
+POST /api/mail/scheduled
+{ "account": "you@gmail.com", "to": "Priya <priya@acme.com>", "subject": "Application: Backend Engineer",
+  "text": "Hi Priya,\n\n...", "sendAt": "2026-12-01T10:00:00+05:30",
+  "followUps": [ { "afterDays": 5, "text": "Hi Priya,\n\nJust following up on my note below..." },
+                 { "afterDays": 7, "text": "..." } ],
+  "stopIf": "domain" }
+```
+
+- `sendAt`: ISO time; empty = now. At most a year ahead. `replyToMessageId` (+ `replyAll`) schedules a reply instead of a new mail.
+- `followUps`: up to 5. Follow-up n is due `afterDays` after step n-1 **actually** went out, is sent as a reply in the same thread with the earlier mail quoted, and only if nobody answered.
+- `stopIf`: what stops the follow-ups. `domain` (default): any mail from their company (`@acme.com` and subdomains); for free providers (gmail.com, outlook.com, yahoo, ...) only the exact address. `sender`: mail from the addresses you wrote to. `thread`: a reply in the thread only. Out-of-office replies never stop them; a bounce or you writing in the thread yourself always does.
+- A second open schedule to the same people with the same subject is refused (409) unless `allowDuplicate: true`.
+- Follow up a mail you sent yourself: `POST /api/mail/scheduled/followup {account, messageId, followUps, stopIf}` (the message must carry the SENT label).
+- Scheduling needs `mail:send`. At send time the mail goes out **as that key**: scope, accounts, daily cap, recipient rules and the pause switch are checked again; a revoked key cancels its mails.
+- Settings: **Send follow-ups only Monday to Friday in working hours** (default on, 10-18 server time) moves a follow-up that falls outside them to the next working hour plus a few random minutes.
+
+| Method and path | Scope | |
+| --- | --- | --- |
+| `POST /api/mail/scheduled` | mail:send | body above; returns the sequence (`seq_...`, steps `sm_...`) |
+| `POST /api/mail/scheduled/followup` | mail:send | `{account, messageId, followUps, stopIf}` |
+| `GET /api/mail/scheduled` | mail:read | `?status=open|sent|cancelled|failed|unknown` (or a comma list) `&account&sequenceId&limit` |
+| `GET /api/mail/scheduled/log` | mail:read | `?after=<log id>&account&event&limit`, newest first |
+| `GET /api/mail/scheduled/:id` | mail:read | a sequence (`seq_` or any `sm_` id) with text and log |
+| `POST /api/mail/scheduled/:id/cancel` | mail:send | sequence, or a follow-up and the later ones |
+| `POST /api/mail/scheduled/:id/send-now` | mail:send | also retries `retry` / `unknown` rows |
+| `GET /api/mail/notifications` | mail:read | `?channel=sent|replies|failures|health&after&before&limit`; `health` rows need an admin key |
+
+Row status: `waiting` (until the step before is sent) → `scheduled` → `sending` → `sent`; or `retry`, `cancelled` (`reason`: `replied`, `bounced`, `you-wrote`, `by-you`, `key-revoked`, `previous-failed`), `failed`, `unknown`.
+
+Failure handling: Gmail or network errors, an account that needs reconnecting (409), the daily cap or a Gmail rate limit (429) and the pause switch are retried after 1, 5, 15, 60, 180, 360, 720 and 1440 minutes; the `failures` channel is told on the first retry and when it gives up. Anything else (a blocked recipient, a bad address) fails at once and cancels the later follow-ups. If the reply check itself fails, the follow-up is not sent and is retried. A mail the server was sending when it stopped becomes `unknown`: check Gmail > Sent, then `send-now` or `cancel`. A mail due while the server was off is sent when it starts again.
+
+Log events (`scheduled_log`): `created`, `scheduled` (a follow-up got its time), `sent`, `retry`, `failed`, `cancelled`, `replied`, `bounced`, `you_wrote`, `auto_reply_ignored`, `unknown`, `send_now`.
+
+### Query it directly
+
+Everything is in `~/.config/jobhunt/secrets.sqlite` (bodies are encrypted; the rest is plain):
+
+```bash
+DB=~/.config/jobhunt/secrets.sqlite
+sqlite3 -header -column $DB "SELECT step, status, reason, recipients, subject, due_at, sent_at, attempts, last_error FROM scheduled_mail ORDER BY created_at DESC LIMIT 20"
+sqlite3 -header -column $DB "SELECT at, event, account, detail FROM scheduled_log ORDER BY id DESC LIMIT 30"
+sqlite3 -header -column $DB "SELECT at, channel, text, delivery FROM notifications WHERE channel = 'replies' ORDER BY id DESC LIMIT 20"
+sqlite3 -header -column $DB "SELECT at, key_name, via, action, target, ok, error FROM audit WHERE via = 'scheduler' ORDER BY id DESC LIMIT 20"
+```
+
+## REST
+
+| Method and path | Body / query | Scope |
+| --- | --- | --- |
+| `GET /api/mail/accounts` | | mail:read (any key) |
+| `GET /api/mail/messages` | `?account&q&max&pageToken&labelIds` | mail:read |
+| `GET /api/mail/messages/:id` | `?account` | mail:read |
+| `GET /api/mail/threads/:id` | `?account` | mail:read |
+| `GET /api/mail/labels` | `?account` | mail:read |
+| `POST /api/mail/drafts` | `{account,to,cc,bcc,subject,text,html,attachments,threadId}` | mail:draft |
+| `POST /api/mail/drafts/:id/send` | `{account}` | mail:send |
+| `POST /api/mail/send` | same as drafts | mail:send |
+| `POST /api/mail/messages/:id/reply` | `{account,text,html,replyAll,cc,send,attachments,quote,exact}` | mail:draft, or mail:send when `send` |
+| `POST /api/mail/modify` | `{account,ids,addLabels,removeLabels,markRead,markUnread,archive,star,unstar}` | mail:organize |
+| `POST /api/mail/messages/:id/trash` | `{account}` | mail:organize |
+| `GET /api/mail/events` | `?after&limit&account` | mail:read |
+| `GET /api/mail/events/stream` | `?after` (or `Last-Event-ID`) | mail:read |
+
+`to`, `cc` and `bcc` take `"a@x.com, Name <b@y.com>"` or an array of addresses. `attachments` are file names inside `JOBHUNT_ATTACHMENTS_DIR`, for example `["resume.pdf"]`. Attachments are off when that variable is unset.
+
+Errors come back as `{ "error": "..." }` with these statuses:
+
+| Status | Meaning |
+| --- | --- |
+| 400 | Bad input |
+| 401 | No key or unknown key |
+| 403 | Missing scope or account, recipient rule, or sending paused |
+| 404 | Not connected or not found |
+| 409 | The account must be reconnected in the dashboard |
+| 429 | Daily cap reached, or Gmail rate limit |
+
+```bash
+K="Authorization: Bearer jh_YOUR_KEY"
+curl -H "$K" "http://127.0.0.1:4777/api/mail/messages?account=you@gmail.com&q=is:unread%20newer_than:2d"
+curl -H "$K" "http://127.0.0.1:4777/api/mail/messages/MSG_ID?account=you@gmail.com"
+curl -X POST -H "$K" -H "content-type: application/json" \
+  -d '{"account":"you@gmail.com","text":"Thanks, Tuesday 3pm works.","send":false}' \
+  http://127.0.0.1:4777/api/mail/messages/MSG_ID/reply
+curl -X POST -H "$K" -H "content-type: application/json" \
+  -d '{"account":"you@gmail.com","ids":["MSG_ID"],"markRead":true,"addLabels":["Job/Replied"]}' \
+  http://127.0.0.1:4777/api/mail/modify
+```
+
+## Discord
+
+Agents and scripts can post to your Discord channel through the server. They use their API key and never see the webhook URL.
+
+1. In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.
+2. Save it in the dashboard (**Settings > Discord**), or `npm run discord -- set` and paste it (read from stdin, so it stays out of shell history). The server checks it with Discord first and stores it encrypted.
+3. Give the agent a key with the `discord:send` scope (it needs no mail scope): dashboard **API keys**, or `npm run keys -- create scout --scopes discord:send`.
+
+| Method and path | Body | Scope |
+| --- | --- | --- |
+| `POST /api/discord/send` | `{content, username?, silent?}` | discord:send |
+| `GET /api/discord/status` | | discord:send |
+
+- `content`: up to 8000 characters, Discord markdown works. Over 2000 it is split at line breaks into up to 4 messages.
+- `username`: display name for the message. Default is the API key's name, so you can tell which agent posted. Discord refuses names containing "discord" or "clyde", so those words are removed.
+- `silent: true` delivers without a push notification.
+- Mentions never ping: `@everyone`, `@here` and `<@id>` show as text.
+- Answer: `{ "ok": true, "parts": 1, "messageIds": ["..."], "channelId": "..." }`. Errors: 400 (empty or too long text, Discord refused it, webhook deleted, Discord rate limit with the wait in seconds), 403 (no `discord:send`), 503 (no webhook saved).
+- Every send is in the audit log as `discord_send` with the key, length and a 120-character preview.
+
+```bash
+curl -X POST -H "Authorization: Bearer jh_YOUR_KEY" -H "content-type: application/json" \
+  -d '{"content":"New React role at Acme: https://acme.com/jobs/42"}' \
+  http://127.0.0.1:4777/api/discord/send
+```
+
+## New-mail notifications
+
+Create watches in the dashboard (**Notifications**). A watch is a Gmail query plus accounts, with an optional webhook. The server polls each account (default every 60 s) using Gmail's history API. Each new inbox message that matches a watch becomes one event. A message is never reported twice for the same watch.
+
+An event:
+
+```json
+{ "id": 12, "at": "...", "watchId": "w_...", "watchName": "Interviews", "account": "you@gmail.com",
+  "messageId": "...", "threadId": "...", "from": "Talent <talent@acme.com>", "subject": "Interview scheduled",
+  "snippet": "...", "receivedAt": "...", "delivery": "ok" }
+```
+
+You can get events four ways:
+
+1. **Poll**: `GET /api/mail/events?after=<last id>`. Store the last id you processed and pass it next time.
+2. **Stream**: `GET /api/mail/events/stream?after=<last id>` sends Server-Sent Events. It first replays the backlog, then sends events live. Event types are `mail` and `test`, and the SSE `id` is the event id.
+3. **MCP**: the `list_mail_events` tool.
+4. **Webhook**: the watch's URL gets a POST:
+
+   ```json
+   { "type": "mail.received", "event": { ...as above, "link": "https://mail.google.com/mail/u/you@gmail.com/#all/<id>" },
+     "text": "New mail for you@gmail.com (Interviews) from ...: Interview scheduled", "content": "..." }
+   ```
+
+   Headers: `X-Jobhunt-Event: mail.received` and `X-Jobhunt-Signature: sha256=<hex HMAC-SHA256 of the raw body with the watch's secret>`. The dashboard shows the secret when you create the watch, and later under **Secret**. Webhooks have a 10 s timeout and are not retried. A failed delivery is recorded on the event (`delivery: "failed: ..."`), and the event stays in the feed.
+
+   Verify in Node:
+
+   ```js
+   const ok = req.headers['x-jobhunt-signature'] === 'sha256=' + crypto.createHmac('sha256', SECRET).update(rawBody).digest('hex');
+   ```
+
+Typical automations:
+
+- **n8n**: a Webhook trigger node gets the event. An HTTP Request node calls `GET /api/mail/messages/{{event.messageId}}?account={{event.account}}` for the body, then an AI node, then `POST .../reply` with `send: false`.
+- **Script or agent loop**: `curl -N` the stream, and for each `mail` event read the message and act.
+- **Phone**: set an ntfy topic URL (`https://ntfy.sh/your-topic`) as the webhook URL.
+
+## Admin API (dashboard)
+
+Only `admin` keys or a dashboard session can call these. `routes.mjs` lists them: `/api/admin/overview`, `accounts/:email/{check,disconnect,backfill}` (`backfill {days}` rereads that account's Sent folder into the contacted index, 202 and runs in the background), `contacted` (per account: people indexed and backfill state), `keys`, `watches`, `watch/run`, `settings`, `audit`, `events`. Connecting an account goes through the browser at `/auth/google/start`, because Google's consent screen needs a person.

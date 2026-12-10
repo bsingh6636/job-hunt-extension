@@ -7,6 +7,8 @@ import { HttpError } from '../http.mjs';
  */
 const BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const SUMMARY_HEADERS = ['From', 'To', 'Cc', 'Subject', 'Date'];
+/** Headers that tell an auto-reply or a bounce from a real reply (schedule.mjs). */
+export const AUTO_HEADERS = ['Auto-Submitted', 'X-Autoreply', 'X-Autorespond', 'X-Auto-Response-Suppress', 'Precedence', 'Content-Type', 'Return-Path'];
 
 export function decodeBase64Url(data) {
   return Buffer.from(data, 'base64url').toString('utf8');
@@ -36,6 +38,16 @@ export function htmlToText(html) {
 
 const header = (headers, name) => headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value;
 
+/** The AUTO_HEADERS present on a message, lower-cased names. */
+function autoHeaders(headers) {
+  const out = {};
+  for (const name of AUTO_HEADERS) {
+    const v = header(headers, name);
+    if (v !== undefined) out[name.toLowerCase()] = v;
+  }
+  return out;
+}
+
 export function summarize(msg) {
   const h = msg.payload?.headers;
   return {
@@ -53,8 +65,12 @@ export function summarize(msg) {
   };
 }
 
-/** Full message: summary + reply headers + text body + attachment list. */
-export function parseFullMessage(msg, maxBodyChars = 50_000) {
+/**
+ * Full message: summary + reply headers + text body + attachment list.
+ * `withHtml` also returns the raw text/html part as `html` (untrusted; only
+ * for quoting under a reply, where humanize.mjs sanitizes it).
+ */
+export function parseFullMessage(msg, maxBodyChars = 50_000, { withHtml = false } = {}) {
   const plain = [];
   const html = [];
   const attachments = [];
@@ -76,14 +92,16 @@ export function parseFullMessage(msg, maxBodyChars = 50_000) {
     replyTo: header(h, 'Reply-To'),
     messageIdHeader: header(h, 'Message-ID') ?? header(h, 'Message-Id'),
     references: header(h, 'References'),
+    headers: autoHeaders(h),
     text,
     truncated,
     attachments,
+    ...(withHtml ? { html: html.join('\n') } : {}),
   };
 }
 
 /** Run `fn` over `items` with at most `limit` in flight (Gmail rate-limits bursts). */
-async function mapLimit(items, limit, fn) {
+export async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -100,6 +118,8 @@ async function mapLimit(items, limit, fn) {
  * @param {{ oauth: { accessToken: (email: string, o?: { force?: boolean }) => Promise<string> }, fetch?: typeof fetch, maxBodyChars?: number }} deps
  */
 export function createGmailClient({ oauth, fetch: fetchImpl = fetch, maxBodyChars = 50_000 }) {
+  /** account -> { name, at } for senderName() */
+  const senderNames = new Map();
   async function call(email, method, path, { query, body } = {}, retried = false) {
     const token = await oauth.accessToken(email, { force: retried });
     const url = new URL(BASE + path);
@@ -123,7 +143,9 @@ export function createGmailClient({ oauth, fetch: fetchImpl = fetch, maxBodyChar
     return data;
   }
 
-  const getFull = async (email, id) => parseFullMessage(await call(email, 'GET', `/messages/${encodeURIComponent(id)}`, { query: { format: 'full' } }), maxBodyChars);
+  /** `forReply`: the whole body (no truncation mark in the quote) plus its HTML part. Agents reading mail get neither. */
+  const getFull = async (email, id, { forReply = false } = {}) =>
+    parseFullMessage(await call(email, 'GET', `/messages/${encodeURIComponent(id)}`, { query: { format: 'full' } }), forReply ? Infinity : maxBodyChars, { withHtml: forReply });
 
   const api = {
     profile: (email) => call(email, 'GET', '/profile'),
@@ -140,6 +162,105 @@ export function createGmailClient({ oauth, fetch: fetchImpl = fetch, maxBodyChar
     },
 
     getMessage: getFull,
+
+    /**
+     * The name Gmail itself puts in From ("Brijesh Kushwaha"), so mail sent
+     * through the API does not go out as a bare address (and the next reply's
+     * "wrote:" line does not read "<you@gmail.com> wrote:"). The send-as
+     * display name when one is set; else the name on this account's own sent
+     * mail (Gmail fills it from the Google profile, which gmail.modify cannot
+     * read). '' when neither is found. Kept for an hour.
+     */
+    async senderName(email) {
+      const self = email.toLowerCase();
+      const cached = senderNames.get(self);
+      if (cached && Date.now() - cached.at < 3_600_000) return cached.name;
+      let name = '';
+      try {
+        const { sendAs = [] } = (await call(email, 'GET', '/settings/sendAs')) ?? {};
+        name = (sendAs.find((s) => s.sendAsEmail?.toLowerCase() === self)?.displayName ?? '').trim();
+      } catch {
+        // fall through to the sent mail
+      }
+      try {
+        if (!name) {
+          const list = await call(email, 'GET', '/messages', { query: { q: 'in:sent', maxResults: 15 } });
+          for (const { id } of list.messages ?? []) {
+            const msg = await call(email, 'GET', `/messages/${encodeURIComponent(id)}`, { query: { format: 'metadata', metadataHeaders: ['From'] } });
+            const m = /^\s*"?([^"<>]*?)"?\s*<([^<>]+)>\s*$/.exec(header(msg.payload?.headers, 'From') ?? '');
+            if (m && m[1].trim() && m[2].trim().toLowerCase() === self) {
+              name = m[1].trim();
+              break;
+            }
+          }
+        }
+      } catch {
+        // a name is a nicety; the mail still goes out with the bare address
+      }
+      if (/[\r\n<>@]/.test(name)) name = '';
+      senderNames.set(self, { name, at: Date.now() });
+      return name;
+    },
+
+    /** Headers + snippet of one message (cheap; what notifications carry). */
+    getSummary: async (email, id) =>
+      summarize(await call(email, 'GET', `/messages/${encodeURIComponent(id)}`, { query: { format: 'metadata', metadataHeaders: SUMMARY_HEADERS } })),
+
+    /** Summary plus the AUTO_HEADERS, to classify a new message as reply, auto-reply or bounce. */
+    async getMeta(email, id) {
+      const msg = await call(email, 'GET', `/messages/${encodeURIComponent(id)}`, { query: { format: 'metadata', metadataHeaders: [...SUMMARY_HEADERS, ...AUTO_HEADERS] } });
+      return { ...summarize(msg), headers: autoHeaders(msg.payload?.headers) };
+    },
+
+    /** Who a message was from and to (Bcc too, on your own sent copy), its labels and Gmail's receive time. For contacted.mjs. */
+    async getParties(email, id) {
+      const msg = await call(email, 'GET', `/messages/${encodeURIComponent(id)}`, { query: { format: 'metadata', metadataHeaders: ['From', 'To', 'Cc', 'Bcc', 'Subject'] } });
+      const h = msg.payload?.headers;
+      return {
+        id: msg.id,
+        threadId: msg.threadId,
+        labelIds: msg.labelIds ?? [],
+        internalDate: msg.internalDate ? new Date(Number(msg.internalDate)).toISOString() : undefined,
+        from: header(h, 'From'),
+        to: header(h, 'To'),
+        cc: header(h, 'Cc'),
+        bcc: header(h, 'Bcc'),
+        subject: header(h, 'Subject'),
+      };
+    },
+
+    /** One page of ids matching `q`, with the token for the next page (backfill). */
+    async listPage(email, q, { pageToken, maxResults = 100 } = {}) {
+      const list = await call(email, 'GET', '/messages', { query: { q, maxResults, pageToken } });
+      return { ids: (list.messages ?? []).map((m) => m.id), nextPageToken: list.nextPageToken };
+    },
+
+    /** Only the ids matching `q` (no per-message fetch). Used to test new mail against a watch's query. */
+    async listIds(email, q, maxResults = 100) {
+      const list = await call(email, 'GET', '/messages', { query: { q, maxResults } });
+      return (list.messages ?? []).map((m) => m.id);
+    },
+
+    /**
+     * Messages added since `startHistoryId` (Gmail's change log). Throws
+     * HttpError(404) when that id is too old for Gmail to remember (about a
+     * week); the caller then restarts from the current profile historyId.
+     */
+    async history(email, startHistoryId) {
+      const added = new Map();
+      let pageToken;
+      let historyId = startHistoryId;
+      for (let page = 0; page < 20; page++) {
+        const h = await call(email, 'GET', '/history', { query: { startHistoryId, historyTypes: 'messageAdded', pageToken, maxResults: 500 } });
+        for (const entry of h.history ?? []) {
+          for (const { message } of entry.messagesAdded ?? []) if (message?.id) added.set(message.id, message);
+        }
+        historyId = h.historyId ?? historyId;
+        pageToken = h.nextPageToken;
+        if (!pageToken) break;
+      }
+      return { historyId: String(historyId), added: [...added.values()].map((m) => ({ id: m.id, threadId: m.threadId, labelIds: m.labelIds ?? [] })) };
+    },
 
     async getThread(email, id) {
       const t = await call(email, 'GET', `/threads/${encodeURIComponent(id)}`, { query: { format: 'full' } });

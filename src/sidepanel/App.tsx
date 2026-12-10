@@ -4,13 +4,15 @@ import { WhatsAppPage } from './pages/WhatsAppPage';
 import { ProfilePage } from './pages/ProfilePage';
 import { AutofillPage } from './pages/AutofillPage';
 import { LogPage } from './pages/LogPage';
+import { NetworkPage } from './pages/NetworkPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { useActiveTab } from './lib/hooks';
 
-type Tab = 'posts' | 'whatsapp' | 'autofill' | 'profile' | 'log' | 'settings';
+type Tab = 'posts' | 'network' | 'whatsapp' | 'autofill' | 'profile' | 'log' | 'settings';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'posts', label: 'Posts' },
+  { id: 'network', label: 'Network' },
   { id: 'whatsapp', label: 'WhatsApp' },
   { id: 'autofill', label: 'Autofill' },
   { id: 'profile', label: 'Profile' },
@@ -20,6 +22,7 @@ const TABS: { id: Tab; label: string }[] = [
 
 function suggestedTab(url: string | undefined): Tab | null {
   if (!url) return null;
+  if (/linkedin\.com\/(?:in|mynetwork)\//i.test(url)) return 'network';
   if (/linkedin\.com/i.test(url)) return 'posts';
   if (/web\.whatsapp\.com/i.test(url)) return 'whatsapp';
   if (/greenhouse\.io|lever\.co|myworkday(jobs|site)\.com/i.test(url)) return 'autofill';
@@ -37,13 +40,15 @@ export function App() {
   });
   const [autoSwitched, setAutoSwitched] = useState<string | undefined>();
 
-  // Follow the user: LinkedIn tab -> Posts, WhatsApp Web -> WhatsApp, ATS tab -> Autofill. Once per URL host.
+  // Follow the user: LinkedIn profile or My Network -> Network, other LinkedIn pages -> Posts, WhatsApp Web -> WhatsApp,
+  // ATS tab -> Autofill. Once per host and suggested tab, so picking another tab by hand sticks until the kind of page changes.
   useEffect(() => {
     const suggestion = suggestedTab(activeTab?.url);
     const host = activeTab?.url ? new URL(activeTab.url).hostname : undefined;
-    if (suggestion && host && host !== autoSwitched) {
+    const key = `${host}|${suggestion}`;
+    if (suggestion && host && key !== autoSwitched) {
       setTab(suggestion);
-      setAutoSwitched(host);
+      setAutoSwitched(key);
     }
   }, [activeTab?.url, autoSwitched]);
 
@@ -66,6 +71,7 @@ export function App() {
       </nav>
       <main className="page">
         {tab === 'posts' && <PostsPage activeTab={activeTab} />}
+        {tab === 'network' && <NetworkPage activeTab={activeTab} />}
         {tab === 'whatsapp' && <WhatsAppPage activeTab={activeTab} />}
         {tab === 'autofill' && <AutofillPage activeTab={activeTab} />}
         {tab === 'profile' && <ProfilePage />}
