@@ -9,13 +9,14 @@ import { createAlerts } from '../server/alerts.mjs';
 import { createApp } from '../server/app.mjs';
 import { createAuth } from '../server/auth.mjs';
 import { createBackups } from '../server/backup.mjs';
-import { loadConfig } from '../server/config.mjs';
+import { deploymentProblems, loadConfig } from '../server/config.mjs';
 import { createSealer } from '../server/crypto.mjs';
 import { createGmailClient } from '../server/gmail/client.mjs';
 import { createOAuth } from '../server/gmail/oauth.mjs';
 import { checkRecipients, createMail, matchesRule } from '../server/mail.mjs';
 import { createMcpHandler } from '../server/mcp.mjs';
 import { createRoutes } from '../server/routes.mjs';
+import { createSampleStore } from '../server/samples.mjs';
 import { createSecretStore } from '../server/secrets.mjs';
 import { createStore } from '../server/store.mjs';
 import { createTelegram } from '../server/telegram.mjs';
@@ -113,7 +114,7 @@ beforeAll(async () => {
   const backups = createBackups({ sources: [{ name: 'jobhunt', path: config.dbPath }, { name: 'secrets', path: config.secretsDbPath }], dir: config.backupDir, key: randomBytes(32), secrets, onRun: (r) => alerts.backupRun(r) });
   auth = createAuth({ secrets, config });
   const routes = createRoutes({ config, secrets, auth, oauth, gmail, mail, watcher, mcp: createMcpHandler({ mail }), telegram, alerts, backups });
-  app = createApp(store, { security: { auth, routes } });
+  app = createApp(store, { samples: createSampleStore(path.join(dir, 'samples')), security: { auth, routes } });
   await new Promise<void>((resolve) => app.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${port}`;
 
@@ -188,6 +189,40 @@ describe('request guard', () => {
     await repo.put({ id: 'ext-1', n: 1 });
     expect(await repo.get('ext-1')).toEqual({ id: 'ext-1', n: 1 });
     await repo.remove('ext-1');
+  });
+
+  it('page samples need jobs:read to read and jobs:write to save', async () => {
+    const writer = key({ name: 'sample-writer', scopes: ['jobs:read', 'jobs:write'] });
+    const mailOnly = key({ name: 'sample-mail', scopes: ['mail:read'] });
+    const saved = await call('POST', '/samples', { key: writer, body: { meta: { url: 'https://www.linkedin.com/feed/' }, html: '<p>mine</p>' } });
+    expect(saved.status).toBe(201);
+    expect((await call('POST', '/samples', { body: { meta: {}, html: '<p>x</p>' } })).status).toBe(401);
+
+    // No key: JSON routes say 401, a browser tab gets a page that links to the dashboard login.
+    expect((await call('GET', '/samples.json')).status).toBe(401);
+    expect((await call('GET', `/samples/${saved.body.id}.json`)).status).toBe(401);
+    const page = await call('GET', `/samples/${saved.body.id}.html`);
+    expect(page.status).toBe(401);
+    expect(page.body).toMatch(/href="\/app"/);
+    expect(page.body).not.toMatch(/mine/);
+    const index = await call('GET', '/samples');
+    expect(index.status).toBe(401);
+    expect(index.body).not.toMatch(/linkedin/);
+    expect((await call('GET', '/samples', { key: mailOnly })).status).toBe(403);
+
+    // A jobs key or the dashboard login reads them; never cached by a proxy.
+    const ok = await call('GET', `/samples/${saved.body.id}.html`, { cookie });
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatch(/mine/);
+    expect(ok.headers.get('cache-control')).toBe('private, no-store');
+    expect((await call('GET', '/samples.json', { key: writer })).body).toHaveLength(1);
+    expect((await call('DELETE', `/samples/${saved.body.id}`, { key: writer })).status).toBe(204);
+  });
+
+  it('bad JSON in job data is a 400, not a 500', async () => {
+    const writer = key({ name: 'bad-json', scopes: ['jobs:read', 'jobs:write'] });
+    const res = await fetch(`${base}/api/posts/bulk`, { method: 'POST', headers: { authorization: `Bearer ${writer}`, 'content-type': 'application/json' }, body: '{nope' });
+    expect(res.status).toBe(400);
   });
 
   it('needs a key for mail and admin for the dashboard API', async () => {
@@ -486,5 +521,20 @@ describe('alerts and backups in the dashboard', () => {
     expect(r.body.files).toHaveLength(2);
     const list = await call('GET', '/api/admin/backups', { cookie });
     expect(list.body.files.map((f: any) => f.file)).toEqual(expect.arrayContaining(r.body.files));
+  });
+});
+
+describe('deploymentProblems', () => {
+  const env = { JOBHUNT_SECRETS_DIR: '/tmp/x' };
+  it('asks nothing of the laptop (loopback HOST)', () => {
+    expect(deploymentProblems(loadConfig(env), env)).toEqual([]);
+  });
+  it('on a box needs an outside master key, exact extension origins and https', () => {
+    const box = { ...env, HOST: '0.0.0.0' };
+    expect(deploymentProblems(loadConfig(box), box)).toHaveLength(3);
+    const wild = { ...box, JOBHUNT_EXTENSION_ORIGINS: 'chrome-extension://*' };
+    expect(deploymentProblems(loadConfig(wild), wild).join(' ')).toMatch(/JOBHUNT_EXTENSION_ORIGINS/);
+    const good = { ...box, JOBHUNT_MASTER_KEY: randomBytes(32).toString('base64'), JOBHUNT_EXTENSION_ORIGINS: 'chrome-extension://abcdef', PUBLIC_URL: 'https://jobs.example.com' };
+    expect(deploymentProblems(loadConfig(good), good)).toEqual([]);
   });
 });

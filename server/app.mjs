@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { hasScope } from './auth.mjs';
-import { HttpError } from './http.mjs';
+import { HttpError, readJson } from './http.mjs';
 import { isSampleId, samplesIndexHtml } from './samples.mjs';
 
 const KEY_HINT = 'create one with: npm run keys -- create extension --scopes jobs:read,jobs:write (or in the dashboard at /app), then paste it in the extension under Settings > Storage';
@@ -10,6 +10,18 @@ function requireJobScope(auth, req, scope) {
   const principal = auth.authenticate(req);
   if (!principal) throw new HttpError(401, `job data needs an API key: ${KEY_HINT}`);
   if (!hasScope(principal, scope)) throw new HttpError(403, `this API key lacks the "${scope}" scope; ${KEY_HINT}`);
+}
+
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+/** What a browser tab gets for a sample page without a login: where to log in, and a same-origin link back (that one carries the cookie). */
+function samplesLoginHtml(pathname, status) {
+  const back = escapeHtml(pathname);
+  const why = status === 403 ? 'This login cannot read job data (it needs the "jobs:read" scope or an admin key).' : 'Page samples need a login.';
+  return `<!doctype html><meta charset="utf-8"><title>Login needed</title>
+<p>${why}</p>
+<p>1. <a href="/app" target="_blank" rel="noopener">Log in to the dashboard</a> with your admin key (opens a new tab).</p>
+<p>2. Then <a href="${back}">open this page again</a>.</p>`;
 }
 
 /** What /health says about the caller's key, without failing. */
@@ -49,10 +61,12 @@ function keyStatus(auth, req) {
  * Gmail broker routes (routes.mjs: /app, /api/mail, /api/admin, /mcp) run
  * first. Job-data routes then need an API key (`Authorization: Bearer jh_...`)
  * or a dashboard session: `jobs:read` for GET, `jobs:write` for changes
- * (an `admin` key has both). Two things stay keyless: GET /health (it answers
- * `ok` and how the caller's key looks; db path and counts only with
- * `jobs:read`) and GET of saved page samples, which open as browser tabs and
- * cannot send a header. Saving or deleting a sample needs `jobs:write`.
+ * (an `admin` key has both). Only GET /health stays keyless (it answers `ok`
+ * and how the caller's key looks; db path and counts only with `jobs:read`).
+ * Page samples need `jobs:read` to read (a browser tab uses the dashboard
+ * login cookie; without one it gets a page saying where to log in) and
+ * `jobs:write` to save or delete. Unexpected errors (500) show their text only
+ * to a caller with a valid key or login.
  */
 export const ALLOWED = new Set(['posts', 'searches', 'whatsappPosts', 'contacts', 'applications', 'fillReports']);
 
@@ -112,22 +126,6 @@ async function handleSamples(req, res, method, pathname, samples) {
   return html === undefined ? send(res, 404, { error: 'not found' }) : sendText(res, 200, html, 'text/html; charset=utf-8', { 'content-security-policy': PAGE_CSP });
 }
 
-function readJson(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      if (chunks.length === 0) return resolve(undefined);
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch (err) {
-        reject(new Error(`invalid JSON body: ${err.message}`));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 /**
  * @param {ReturnType<typeof import('./store.mjs').createStore>} store
  * @param {{
@@ -160,7 +158,17 @@ export function createApp(store, { log = () => {}, samples, security } = {}) {
       }
       if (url.pathname === '/samples' || url.pathname.startsWith('/samples/') || url.pathname === '/samples.json') {
         if (!samples) return send(res, 404, { error: 'page samples are not enabled on this server' });
-        if (security && method !== 'GET') requireJobScope(security.auth, req, 'jobs:write');
+        if (security) {
+          // Saved pages hold your LinkedIn page and other people's posts: reading needs jobs:read too.
+          const scope = method === 'GET' ? 'jobs:read' : 'jobs:write';
+          const principal = security.auth.authenticate(req);
+          if (method === 'GET' && !hasScope(principal, scope) && !url.pathname.endsWith('.json')) {
+            const status = principal ? 403 : 401;
+            return sendText(res, status, samplesLoginHtml(url.pathname, status), 'text/html; charset=utf-8', { 'content-security-policy': PAGE_CSP, 'cache-control': 'no-store' });
+          }
+          requireJobScope(security.auth, req, scope);
+          res.setHeader('cache-control', 'private, no-store');
+        }
         return await handleSamples(req, res, method, url.pathname, samples);
       }
 
@@ -200,10 +208,18 @@ export function createApp(store, { log = () => {}, samples, security } = {}) {
 
       return send(res, 405, { error: 'method not allowed' });
     } catch (err) {
-      const status = Number.isInteger(err.status) ? err.status : 500;
+      const known = Number.isInteger(err.status);
+      const status = known ? err.status : 500;
       log(`error ${status}: ${err.message}`);
       if (res.headersSent) return res.end();
-      return send(res, status, { error: err.message });
+      // An unexpected error's text can show paths and internals: only to a caller with a valid key or login.
+      let show = known || !security;
+      if (!show) {
+        try {
+          show = Boolean(security.auth.authenticate(req));
+        } catch {}
+      }
+      return send(res, status, { error: show ? err.message : 'internal error (details in the server log)' });
     }
   });
 }

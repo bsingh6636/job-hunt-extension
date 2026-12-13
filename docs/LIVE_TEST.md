@@ -38,7 +38,7 @@ If posts were captured, check one card in the panel: author name present? text f
 
 ## 2b. Page samples (when extraction captures nothing or misses fields)
 
-The Diagnose report only describes structure. When LinkedIn changes its markup, the fix needs the real HTML. **Save page sample** sends the full page to the local server, which saves it under `server/data/samples/` (git-ignored). Browse saved samples at `http://127.0.0.1:4777/samples`. Samples contain other people's public post text, so never commit or upload them.
+The Diagnose report only describes structure. When LinkedIn changes its markup, the fix needs the real HTML. **Save page sample** sends the full page to the local server, which saves it under `server/data/samples/` (git-ignored). Browse saved samples at `http://127.0.0.1:4777/samples` (log in to the dashboard at `/app` in the same browser first; since 2026-12-11 samples need a login). Samples contain other people's public post text, so never commit or upload them.
 
 1. On the search results tab, find the first three posts. For each, open its `...` menu > **Copy link to post**. In the side panel, Posts > **Page sample** > Notes, paste one line per post: `1 | <author name> | <first five words of the post> | <copied link>`.
 2. Press **Save page sample** without expanding anything. This is sample 1.

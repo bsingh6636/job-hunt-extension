@@ -5,7 +5,7 @@ import { createApp } from './app.mjs';
 import { createAuth } from './auth.mjs';
 import { createBackups } from './backup.mjs';
 import { createContactIndex } from './contacted.mjs';
-import { loadConfig, looksSynced } from './config.mjs';
+import { deploymentProblems, loadConfig, looksSynced } from './config.mjs';
 import { createSealer, deriveKey, loadMasterKey } from './crypto.mjs';
 import { createGmailClient } from './gmail/client.mjs';
 import { createOAuth } from './gmail/oauth.mjs';
@@ -26,10 +26,18 @@ import { createWatcher } from './watch.mjs';
  * Local server: job data for the extension, plus the Gmail broker (connected
  * Gmail accounts, mail API and MCP for agents, new-mail notifications,
  * dashboard at /app). Run with `npm run server`. Settings: see config.mjs.
- * Binds to 127.0.0.1 only; nothing is reachable from the network.
+ * Binds to 127.0.0.1 by default; nothing is reachable from the network. On a
+ * box (HOST=0.0.0.0 in a container behind a TLS proxy, docs/plans/server-deploy)
+ * it refuses to start until deploymentProblems() is empty.
  */
 const config = loadConfig();
 const log = (line) => console.log(`[server] ${line}`);
+const problems = deploymentProblems(config);
+if (problems.length) {
+  console.error(`[server] HOST=${config.host} is not loopback, so this is a server deployment. Refusing to start until you:`);
+  for (const p of problems) console.error(`[server]   - ${p}`);
+  process.exit(1);
+}
 // Every file this process creates (SQLite -wal/-shm, backups, master.key) is readable by this user only.
 process.umask(0o077);
 mkdirSync(config.dataDir, { recursive: true });

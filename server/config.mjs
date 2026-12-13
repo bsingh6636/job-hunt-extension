@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
  * Every setting the server reads from the environment, in one place, so the
  * same code runs on this laptop now and on a server later with different env.
  *
- *   HOST                       bind address (127.0.0.1; keep it, put TLS in front on a server)
+ *   HOST                       bind address (127.0.0.1). Anything else (0.0.0.0 in a container with no
+ *                              published ports, behind a TLS proxy) needs the settings deploymentProblems() lists
  *   PORT                       4777
  *   PUBLIC_URL                 the URL a browser uses to reach the server (OAuth redirect, dashboard)
  *   JOBHUNT_DB                 job data SQLite file (server/data/jobhunt.sqlite)
@@ -89,6 +90,24 @@ export function loadConfig(env = process.env) {
     google: loadGoogleClient(env, secretsDir),
     googleRedirectUri: `${publicUrl}/auth/google/callback`,
   };
+}
+
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * A HOST other than loopback means the server is on a box (e.g. the temp-box
+ * container, HOST=0.0.0.0 behind Caddy and Cloudflare). Then it must not fall
+ * back to the laptop defaults: a master.key next to the data it encrypts, any
+ * extension origin, or a session cookie without Secure. Returns what is wrong;
+ * index.mjs refuses to start when the list is not empty.
+ */
+export function deploymentProblems(config, env = process.env) {
+  if (LOOPBACK.has(config.host)) return [];
+  const problems = [];
+  if (!config.masterKey && !config.masterKeyFile) problems.push('set JOBHUNT_MASTER_KEY or JOBHUNT_MASTER_KEY_FILE (a master.key next to secrets.sqlite does not protect it)');
+  if (!env.JOBHUNT_EXTENSION_ORIGINS || config.extensionOrigins.some((o) => o.includes('*'))) problems.push('set JOBHUNT_EXTENSION_ORIGINS to your exact extension origin(s), e.g. chrome-extension://<id>, without "*"');
+  if (!config.publicUrl.startsWith('https://')) problems.push('set PUBLIC_URL to the https:// address browsers use');
+  return problems;
 }
 
 /** Folders that sync to someone's cloud. Secrets there would be uploaded. */

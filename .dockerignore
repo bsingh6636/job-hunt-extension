@@ -1,0 +1,12 @@
+# The server image (../infra/temp-box Dockerfile.node) must never contain personal data or local secrets.
+.git
+node_modules
+dist
+.vite
+*.log
+.env
+.env.*
+server/data
+profile/profile.json
+profile/*.local.json
+exports
