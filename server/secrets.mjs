@@ -595,7 +595,10 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
         const r = db.prepare(`SELECT company, role FROM app_log WHERE thread_id = ? AND (company IS NOT NULL OR role IS NOT NULL) ORDER BY at LIMIT 1`).get(threadId);
         return r ? { company: r.company ?? undefined, role: r.role ?? undefined } : undefined;
       },
-      /** Newest first. Text filters are case-insensitive substrings. */
+      /**
+       * Newest first. Text filters are case-insensitive substrings.
+       * @param {{ q?: string, company?: string, to?: string, threadId?: string, event?: string, account?: string, accounts?: string[], after?: string, before?: string, attachment?: string, limit?: number }} [f]
+       */
       list({ q, company, to, threadId, event, account, accounts, after, before, attachment, limit = 50 } = {}) {
         const where = [];
         const args = [];

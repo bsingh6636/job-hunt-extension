@@ -90,7 +90,8 @@ const backups = createBackups({
 });
 const auth = createAuth({ secrets, config });
 const routes = createRoutes({ config, secrets, auth, oauth, gmail, mail, contacts, watcher, mcp: createMcpHandler({ mail, scheduler, notifier, discord }), telegram, alerts, backups, scheduler, notifier, discord, log });
-const app = createApp(store, { samples, log, security: { auth, routes } });
+// Extension applications (new, or a status change) also go into the job-search log.
+const app = createApp(store, { samples, log, security: { auth, routes }, onPut: (collection, item, prev) => collection === 'applications' && mail.logApplication(item, prev) });
 
 // First run: no admin key yet, so nobody could log in to the dashboard. Make one and show it once.
 const hasAdmin = auth.listKeys().some((k) => !k.revokedAt && k.scopes.includes('admin'));

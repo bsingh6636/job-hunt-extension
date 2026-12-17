@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { cleanLogInput, createAppLog } from './applog.mjs';
+import { cleanSendLog, createAppLog } from './applog.mjs';
 import { ATTACHMENT_ID, createAttachmentStore, sha256Hex } from './attachments.mjs';
 import { canUseAccount, requireScope } from './auth.mjs';
 import { HttpError } from './http.mjs';
@@ -262,6 +262,9 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
     logList: (principal, filters) => appLog.list(principal, filters),
     logAdd: (principal, via, input) => appLog.add(principal, via, input),
     logImport: (principal, via, rows) => appLog.importRows(principal, via, rows),
+    /** For app.mjs: an application the extension saved (new, or its status changed). */
+    logApplication: (item, prev) => appLog.recordApplication(item, prev),
+
     /** For the watcher: new mail in a thread the log knows is logged as recruiter_reply (one Gmail call per such mail only). */
     async logIncoming(email, added) {
       for (const m of added ?? []) {
@@ -305,7 +308,7 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
       act(p, via, { action: 'send', scope: 'mail:send', account: m.account, target: (r) => r.messageId, detail: { subject: m.subject, to: m.to } }, async (email) => {
         const r = recipientsOf(m);
         checkSend(p, email, r.emails);
-        cleanLogInput(m.log); // a bad `log` is a 400 before anything is sent
+        cleanSendLog(m.log); // a bad or non-standard `log` is a 400 before anything is sent
         const files = loadAttachments(m.attachments);
         const raw = toBase64Url(buildMime({ from: await fromOf(email), to: r.to, cc: r.cc, bcc: r.bcc, subject: m.subject, ...mailBody(m), attachments: files }));
         const sent = await gmail.send(email, raw, m.threadId);
@@ -329,7 +332,7 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
           const from = await fromOf(email);
           // Our own earlier mail sent with a bare address: name it in the "wrote:" line, as Gmail would have.
           const quoted = String(parts.orig.from ?? '').trim().toLowerCase() === email ? { ...parts.orig, from } : parts.orig;
-          cleanLogInput(log);
+          cleanSendLog(log);
           const files = loadAttachments(attachments);
           const mime = { from, to: parts.to, cc: parts.cc, subject: parts.subject, ...replyBody({ text, html, exact, quote }, quoted), inReplyTo: parts.inReplyTo, references: parts.references, attachments: files };
           if (send) {
@@ -348,6 +351,7 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
 
     sendDraft: (p, via, { account, draftId, log }) =>
       act(p, via, { action: 'send_draft', scope: 'mail:send', account, target: (r) => r.messageId, detail: { draftId } }, async (email) => {
+        cleanSendLog(log);
         const draft = await gmail.getDraft(email, draftId);
         const r = recipientsOf({ to: draft.message.to, cc: draft.message.cc });
         checkSend(p, email, r.emails);

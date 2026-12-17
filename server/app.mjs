@@ -132,9 +132,20 @@ async function handleSamples(req, res, method, pathname, samples) {
  *   log?: (line: string) => void,
  *   samples?: ReturnType<typeof import('./samples.mjs').createSampleStore>,
  *   security?: { auth: ReturnType<typeof import('./auth.mjs').createAuth>, routes: ReturnType<typeof import('./routes.mjs').createRoutes> },
+ *   onPut?: (collection: string, item: any, prev: any) => unknown,
  * }} [options]
+ *
+ * `onPut(collection, item, prev)`: called after each stored item (PUT and bulk), never allowed
+ * to fail the request. index.mjs uses it to put extension applications into the job-search log.
  */
-export function createApp(store, { log = () => {}, samples, security } = {}) {
+export function createApp(store, { log = () => {}, samples, security, onPut } = {}) {
+  const afterPut = (collection, item, prev) => {
+    try {
+      onPut?.(collection, item, prev);
+    } catch (err) {
+      log(`onPut ${collection}: ${err.message}`);
+    }
+  };
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const method = req.method ?? 'GET';
@@ -187,13 +198,18 @@ export function createApp(store, { log = () => {}, samples, security } = {}) {
       if (method === 'PUT' && tail) {
         const item = await readJson(req);
         if (!item || item.id !== tail) return send(res, 400, { error: 'body.id must equal the URL id' });
+        const prev = onPut ? store.get(collection, tail) : undefined;
         store.put(collection, item);
+        afterPut(collection, item, prev);
         return send(res, 200, item);
       }
       if (method === 'POST' && tail === 'bulk') {
         const items = await readJson(req);
         if (!Array.isArray(items)) return send(res, 400, { error: 'body must be an array' });
-        return send(res, 200, { stored: store.putMany(collection, items) });
+        const prevs = onPut ? items.map((i) => (i?.id ? store.get(collection, i.id) : undefined)) : [];
+        const stored = store.putMany(collection, items);
+        if (onPut) items.forEach((i, n) => afterPut(collection, i, prevs[n]));
+        return send(res, 200, { stored });
       }
       if (method === 'POST' && tail === 'bulk-delete') {
         const ids = await readJson(req);

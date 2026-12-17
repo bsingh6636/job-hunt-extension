@@ -2,7 +2,7 @@ import { canUseAccount, requireScope } from './auth.mjs';
 import { randomToken } from './crypto.mjs';
 import { humanizeHtml, humanizeText } from './gmail/humanize.mjs';
 import { addressEmail, assertHeaderSafe, parseAddressList } from './gmail/mime.mjs';
-import { cleanLogInput } from './applog.mjs';
+import { cleanSendLog, createAppLog } from './applog.mjs';
 import { HttpError } from './http.mjs';
 import { checkRecipients } from './mail.mjs';
 import { gmailLink } from './watch.mjs';
@@ -176,7 +176,30 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
   const seal = (body) => sealer.seal(JSON.stringify(body));
   const openBody = (row) => JSON.parse(sealer.open(row.sealedBody));
   const tell = (channel, text, row) => Promise.resolve(notify(channel, text, { account: row.account, ref: row.sequenceId })).catch(() => {});
-  const addLog = (row, event, detail) => secrets.scheduledLog.add({ mailId: row.id, sequenceId: row.sequenceId, account: row.account, event, detail });
+  const appLog = createAppLog({ secrets });
+  /**
+   * Every scheduler event goes to its own log (scheduled_log) and, mapped onto the standard,
+   * to the job-search log (applog.mjs recordScheduled: scheduled / cancelled / delivery_failure).
+   */
+  function recordLog(e) {
+    secrets.scheduledLog.add(e);
+    try {
+      const row = e.mailId ? secrets.scheduled.get(e.mailId) : secrets.scheduled.sequence(e.sequenceId)[0];
+      if (!row) return;
+      const logOf = (r) => {
+        try {
+          return r && openBody(r).log;
+        } catch {
+          return undefined;
+        }
+      };
+      const log = logOf(row) ?? logOf(secrets.scheduled.sequence(row.sequenceId)[0]);
+      appLog.recordScheduled({ entry: e, row, log });
+    } catch {
+      // the job-search log must never break scheduling
+    }
+  }
+  const addLog = (row, event, detail) => recordLog({ mailId: row.id, sequenceId: row.sequenceId, account: row.account, event, detail });
   const who = (row) => short(row.recipients.join(', '), 120) || '(no recipient)';
 
   function view(row, { withBody = false } = {}) {
@@ -310,7 +333,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
     const reason = { replied: 'replied', bounced: 'bounced', you_wrote: 'you-wrote' }[found.kind];
     const n = cancelOpen(rows, reason);
     if (!n) return 0;
-    secrets.scheduledLog.add({ sequenceId: first.sequenceId, account: first.account, event: found.kind, detail: { messageId: found.messageId, from: found.from, subject: found.subject, otherThread: Boolean(found.otherThread), cancelled: n } });
+    recordLog({ sequenceId: first.sequenceId, account: first.account, event: found.kind, detail: { messageId: found.messageId, from: found.from, subject: found.subject, otherThread: Boolean(found.otherThread), cancelled: n } });
     const link = found.messageId ? ` ${gmailLink(first.account, found.messageId)}` : '';
     const subject = short(first.subject, 100);
     if (found.kind === 'replied') {
@@ -487,7 +510,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
         const { text, html } = human(cleanText(input.text, 'text'), cleanText(input.html, 'html'), Boolean(input.exact));
         if (!text.trim() && !html.trim()) throw new HttpError(400, 'text or html is required');
         const attachments = cleanAttachments(input.attachments);
-        cleanLogInput(input.log); // 400 now, not when the mail is due
+        cleanSendLog(input.log); // 400 now, not when the mail is due
         const log = input.log ?? undefined;
         const rules = p.recipientRules ?? { allow: [], block: [] };
         let first;
@@ -543,7 +566,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
           dueAt: iso(sendAt),
         };
         secrets.scheduled.insertMany([step0, ...followupRows(followUps, ctx)]);
-        secrets.scheduledLog.add({ mailId: step0.id, sequenceId, account, event: 'created', detail: { by: p.name, via, kind: first.kind, sendAt: step0.sendAt, followUps: followUps.map((f) => f.afterDays), stopIf } });
+        recordLog({ mailId: step0.id, sequenceId, account, event: 'created', detail: { by: p.name, via, kind: first.kind, sendAt: step0.sendAt, followUps: followUps.map((f) => f.afterDays), stopIf } });
         audit(p, via, account, 'schedule', sequenceId, true, null, { sendAt: step0.sendAt, followUps: followUps.length, to: first.recipients });
         kick();
         return sequenceView(sequenceId);
@@ -580,7 +603,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
         const due = followupDue(anchor, rows[0].afterDays);
         Object.assign(rows[0], { status: 'scheduled', sendAt: iso(due), dueAt: iso(due) });
         secrets.scheduled.insertMany([step0, ...rows]);
-        secrets.scheduledLog.add({ mailId: step0.id, sequenceId, account, event: 'created', detail: { by: p.name, via, kind: 'external', messageId: step0.sentMessageId, firstFollowUp: iso(due), followUps: followUps.map((f) => f.afterDays), stopIf } });
+        recordLog({ mailId: step0.id, sequenceId, account, event: 'created', detail: { by: p.name, via, kind: 'external', messageId: step0.sentMessageId, firstFollowUp: iso(due), followUps: followUps.map((f) => f.afterDays), stopIf } });
         audit(p, via, account, 'schedule_followup', sequenceId, true, null, { messageId: step0.sentMessageId, followUps: followUps.length, to: recipients });
         kick();
         return sequenceView(sequenceId);
@@ -621,7 +644,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
       const n = cancelOpen(rows.filter((r) => r.step >= from), 'by-you');
       if (!n && !rows.some((r) => r.step >= from && r.status === 'unknown')) throw new HttpError(409, 'nothing left to cancel: already sent, cancelled or failed');
       for (const r of rows) if (r.step >= from && r.status === 'unknown') secrets.scheduled.update(r.id, { status: 'cancelled', reason: 'by-you' }, { onlyIfStatus: 'unknown' });
-      secrets.scheduledLog.add({ mailId: target?.id ?? null, sequenceId: rows[0].sequenceId, account: rows[0].account, event: 'cancelled', detail: { by: p.name, via, fromStep: from } });
+      recordLog({ mailId: target?.id ?? null, sequenceId: rows[0].sequenceId, account: rows[0].account, event: 'cancelled', detail: { by: p.name, via, fromStep: from } });
       audit(p, via, rows[0].account, 'schedule_cancel', rows[0].sequenceId, true);
       return sequenceView(rows[0].sequenceId);
     },
@@ -634,7 +657,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
       if (!row) throw new HttpError(409, 'nothing to send now in this sequence');
       if (row.status === 'waiting') throw new HttpError(409, `waiting for step ${row.step - 1} to be sent first`);
       if (!['scheduled', 'retry', 'unknown'].includes(row.status)) throw new HttpError(409, `already ${row.status}`);
-      secrets.scheduledLog.add({ mailId: row.id, sequenceId: row.sequenceId, account: row.account, event: 'send_now', detail: { by: p.name, via, was: row.status } });
+      recordLog({ mailId: row.id, sequenceId: row.sequenceId, account: row.account, event: 'send_now', detail: { by: p.name, via, was: row.status } });
       secrets.scheduled.update(row.id, { due_at: iso(now()) });
       await processRow({ ...secrets.scheduled.get(row.id) });
       return sequenceView(row.sequenceId, { withLog: true });
@@ -680,7 +703,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
           if (kind === 'bounce') {
             if (sameThread) await stopSequence(s, { kind: 'bounced', messageId: m.id, from, subject: mm.subject });
           } else if (kind === 'auto') {
-            secrets.scheduledLog.add({ sequenceId: s.sequenceId, account: email, event: 'auto_reply_ignored', detail: { messageId: m.id, from, subject: mm.subject } });
+            recordLog({ sequenceId: s.sequenceId, account: email, event: 'auto_reply_ignored', detail: { messageId: m.id, from, subject: mm.subject } });
             await tell('replies', `Auto-reply from ${from} ("${short(mm.subject, 80)}") ignored: follow-ups of "${short(s.subject, 80)}" stay scheduled.`, s);
           } else {
             await stopSequence(s, { kind: 'replied', messageId: m.id, from, subject: mm.subject, otherThread: !sameThread });

@@ -154,13 +154,33 @@ Details, for choosing a resume: the server reads the PDF's page count and title 
 
 The CLI reads the server from `JOBHUNT_URL` (default `https://jobhunt.brijeshhq.com`) and the key from `JOBHUNT_KEY`, else the file `JOBHUNT_KEY_FILE`, else `~/.config/jobhunt/claude-code.key`. Scheduling a mail with an unknown id, or while attachments are off, fails at once (400/404) instead of when the mail is due. Files live in `<JOBHUNT_ATTACHMENTS_DIR>/by-id/<id>/<name>` with `.meta.json` next to it; on the temp box that is `/srv/app/server/data/attachments`, inside the persisted data volume.
 
-## The job-search log (one place)
+## The job-search log (one place, one standard)
 
-The server keeps the only log (table `app_log` in `secrets.sqlite`, in every backup):
+The server keeps the only log (table `app_log` in `secrets.sqlite`, in every backup). Every row uses this standard (`LOG_EVENTS` / `LOG_STATUSES` in `server/applog.mjs`); a non-standard `event` or `status` is refused (400), and an import maps older spellings onto it (`follow-up` -> `follow_up`, `gmail_sent_verified` -> `sent`, ...; anything unknown becomes `note` with `extra.kind`).
+
+| event | written by | default status | meaning |
+| --- | --- | --- | --- |
+| `application` | server on send (agent sets it with `log`), by hand, import | sent | first mail (or form) for a role |
+| `follow_up` | server (scheduled follow-ups automatically), agent `log`, by hand | sent | follow-up mail |
+| `reply` | server (any reply sent through it) | sent | our reply in a thread |
+| `mail` | server | sent | other mail sent through the server |
+| `recruiter_reply` | server (watcher, new mail in a logged thread), by hand | received | they answered |
+| `scheduled` | server, when a mail or follow-up is queued and when the next follow-up gets its time | scheduled | `extra.sendAt`, `extra.sequenceId`, `extra.step` |
+| `cancelled` | server: you cancelled, they replied, you wrote yourself, key revoked | cancelled | `extra.reason`, `extra.stopped` |
+| `delivery_failure` | server: bounce or final send failure | failed | `extra.error` / `extra.from` |
+| `portal_application` | extension (an application saved as applied), by hand | done | applied on a job site |
+| `interview`, `offer`, `rejection` | extension (status change), by hand | done | |
+| `call` | by hand | done | |
+| `note` | by hand, import | done | anything else, `extra.kind` says what |
+
+Statuses: `sent | received | scheduled | cancelled | failed | done`. Fixed fields: `at, event, status, company, role, account, recipients[], subject, messageId, threadId, attachments[{id?, name, size?, sha256?}], origin (server | manual | import), keyName, via, extra{...}`. Free-form details (note, leadId, sourcePost, link, jobUrl) go in `extra`.
 
 - **Every mail sent through the server is logged automatically**: send, reply, sent draft, scheduled mail and each follow-up, with account, recipients, subject, message and thread ids and attachments (id, name, size, sha256). Never log a sent mail again.
+- On a send, `log.event` may only be `application`, `follow_up`, `reply` or `mail`; other events go through `add_log_entry`.
 - Add company, role and event **in the same call** with `log`: `"log": {"event": "application", "company": "Acme", "role": "Backend Engineer", "note": "...", "leadId": "..."}` on `send_mail`, `reply`, `send_draft`, `schedule_mail` (its follow-ups are logged as `follow_up` with the same company and role). Without `log`, a new mail is logged as `mail` and a reply as `reply`; replies and follow-ups take company and role from the thread.
 - Mail that arrives in a logged thread is logged as `recruiter_reply` by the watcher.
+- Scheduling is logged too: `scheduled` when queued (and when each follow-up gets its time), `cancelled` when stopped (with the reason), `delivery_failure` on a bounce or final failure. Company and role come from `log` on `schedule_mail`.
+- The extension's applications (Applications collection) are logged when saved as applied (`portal_application`) and on each status change (`interview`, `offer`, `rejection`).
 - Anything else (a mail sent from Gmail by hand, a call, an interview, a rejection, a portal application): `add_log_entry` / `POST /api/mail/log`.
 - Older logs: `npm run log -- import <file.jsonl>` (one JSON object per line, the resume library's `Job_Application_Email_Log.jsonl` format). Safe to run again: rows with the same account + message id + event, or identical rows, are skipped.
 - Terminal: `npm run log -- search [text] [--company X] [--to X] [--event X] [--limit N]`.

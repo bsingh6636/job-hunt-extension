@@ -14,7 +14,67 @@ import { HttpError } from './http.mjs';
  *     POST /api/mail/log; older logs (the resume library's JSONL) with POST /api/mail/log/import.
  */
 
-export const LOG_EVENTS_HINT = 'application | follow_up | reply | recruiter_reply | interview | rejection | offer | delivery_failure | note | mail';
+/**
+ * THE STANDARD. Every row has one of these events and one of these statuses; nothing else
+ * is stored. Writers: S = server, automatically; A = agent `log` on a send; M = by hand
+ * (add_log_entry / POST /api/mail/log); X = extension; I = import.
+ */
+export const LOG_EVENTS = {
+  application: 'first mail (or form) for a role (S/A/M/I)',
+  follow_up: 'follow-up mail, scheduled or by hand (S/A/M/I)',
+  reply: 'our reply in a thread (S/A/M/I)',
+  mail: 'other mail sent through the server (S)',
+  recruiter_reply: 'mail from them in a logged thread (S/M/I)',
+  scheduled: 'a mail or follow-up was queued; extra.sendAt (S)',
+  cancelled: 'queued mail stopped; extra.reason: replied | bounced | you-wrote | by-you | key-revoked (S/M)',
+  delivery_failure: 'bounce or send failure; extra.error (S/M/I)',
+  portal_application: 'applied on a job site / ATS (X/M/I)',
+  interview: 'interview scheduled or done (X/M/I)',
+  offer: 'offer (X/M/I)',
+  rejection: 'rejection (X/M/I)',
+  call: 'phone or video call (M/I)',
+  note: 'anything else; extra.kind says what (M/I)',
+};
+export const LOG_STATUSES = ['sent', 'received', 'scheduled', 'cancelled', 'failed', 'done'];
+/** Events an agent may name in `log.event` on a send (the server fills reply/mail itself). */
+export const SEND_EVENTS = ['application', 'follow_up', 'reply', 'mail'];
+export const LOG_EVENTS_HINT = Object.keys(LOG_EVENTS).join(' | ');
+
+/** Other spellings seen in older logs and from agents, mapped onto the standard. */
+const SYNONYMS = {
+  applied: 'application', apply: 'application', application_sent: 'application', cold_email: 'application', outreach: 'application',
+  eligibility_inquiry: 'application', referral_request: 'application', application_outreach: 'application', opportunity_inquiry: 'application',
+  walk_in_eligibility_inquiry: 'application', inquiry: 'application', application_additional_recipient: 'application', application_resend: 'application',
+  schedule_cancelled: 'cancelled', portal_application_receipt: 'recruiter_reply', screening_details_sent: 'reply',
+  followup: 'follow_up', follow: 'follow_up', reminder: 'follow_up', nudge: 'follow_up',
+  reply_with_details: 'reply', manual_message_sent: 'reply', response: 'reply',
+  recruiter_inquiry: 'recruiter_reply', recruiter_response: 'recruiter_reply', application_receipt: 'recruiter_reply', received: 'recruiter_reply', inbound: 'recruiter_reply',
+  bounce: 'delivery_failure', bounced: 'delivery_failure', delivery_failed: 'delivery_failure', failed: 'delivery_failure',
+  portal: 'portal_application', ats_application: 'portal_application', form_submitted: 'portal_application',
+  interview_scheduled: 'interview', screening: 'interview', rejected: 'rejection', declined: 'rejection', offered: 'offer',
+  phone_call: 'call', canceled: 'cancelled', queued: 'scheduled',
+};
+const STATUS_SYNONYMS = { gmail_sent_verified: 'sent', verified: 'sent', delivered: 'sent', replied: 'received', bounced: 'failed', error: 'failed', completed: 'done', applied: 'done', canceled: 'cancelled' };
+
+const slug = (v) => String(v).trim().toLowerCase().replace(/[\s-]+/g, '_');
+
+/** A standard event name, or undefined. */
+export function standardEvent(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  const e = slug(v);
+  return LOG_EVENTS[e] ? e : SYNONYMS[e];
+}
+
+/** A standard status: known spelling, or by prefix (gmail_sent_* -> sent), else undefined. */
+export function standardStatus(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  const s = slug(v);
+  if (LOG_STATUSES.includes(s)) return s;
+  if (STATUS_SYNONYMS[s]) return STATUS_SYNONYMS[s];
+  const hit = LOG_STATUSES.find((x) => s.includes(x)) ?? Object.keys(STATUS_SYNONYMS).find((x) => s.includes(x));
+  return hit ? (STATUS_SYNONYMS[hit] ?? hit) : undefined;
+}
+
 const NAMED = ['event', 'company', 'role', 'status'];
 const MAX_EXTRA_KEYS = 30;
 const MAX_VALUE = 4000;
@@ -42,7 +102,14 @@ export function cleanLogInput(input) {
   for (const k of NAMED) {
     const v = str(input[k]);
     if (v && v.length > 200) throw new HttpError(400, `log.${k}: at most 200 characters`);
-    if (v) out[k] = k === 'event' ? v.toLowerCase().replace(/[\s-]+/g, '_') : v;
+    if (!v) continue;
+    if (k === 'event') {
+      out.event = standardEvent(v);
+      if (!out.event) throw new HttpError(400, `log.event "${v}" is not standard: use ${LOG_EVENTS_HINT}`);
+    } else if (k === 'status') {
+      out.status = standardStatus(v);
+      if (!out.status) throw new HttpError(400, `log.status "${v}" is not standard: use ${LOG_STATUSES.join(' | ')}`);
+    } else out[k] = v;
   }
   const rest = Object.entries(input).filter(([k, v]) => !NAMED.includes(k) && v !== undefined && v !== null && v !== '');
   if (rest.length > MAX_EXTRA_KEYS) throw new HttpError(400, `log: at most ${MAX_EXTRA_KEYS} extra fields`);
@@ -53,6 +120,21 @@ export function cleanLogInput(input) {
   }
   return out;
 }
+
+/** `log` on a send or schedule: standard, and an event a sent mail can be. */
+export function cleanSendLog(input) {
+  const l = cleanLogInput(input);
+  if (l.event && !SEND_EVENTS.includes(l.event)) throw new HttpError(400, `log.event on a mail is one of ${SEND_EVENTS.join(' | ')} (log "${l.event}" with add_log_entry)`);
+  return l;
+}
+
+/** The status a row of this event has when nobody says otherwise. */
+export function defaultStatus(event) {
+  return { recruiter_reply: 'received', scheduled: 'scheduled', cancelled: 'cancelled', delivery_failure: 'failed', application: 'sent', follow_up: 'sent', reply: 'sent', mail: 'sent' }[event] ?? 'done';
+}
+
+/** Extension application status -> standard event (only these are logged). */
+const APPLICATION_EVENTS = { applied: 'portal_application', interview: 'interview', offer: 'offer', rejected: 'rejection', withdrawn: 'note', screening: 'note' };
 
 /** @param {{ secrets: ReturnType<typeof import('./secrets.mjs').createSecretStore> }} deps */
 export function createAppLog({ secrets }) {
@@ -65,12 +147,12 @@ export function createAppLog({ secrets }) {
      */
     recordSent({ principal, via, account, kind, sent, subject, recipients, attachments, log }) {
       try {
-        const l = cleanLogInput(log);
+        const l = cleanSendLog(log);
         const fromThread = store.threadInfo(sent.threadId) ?? {};
         return store.add({
           at: new Date().toISOString(),
           event: l.event ?? (kind === 'reply' ? 'reply' : 'mail'),
-          status: l.status ?? 'sent',
+          status: 'sent',
           company: l.company ?? fromThread.company,
           role: l.role ?? fromThread.role,
           account,
@@ -111,6 +193,80 @@ export function createAppLog({ secrets }) {
       });
     },
 
+    /**
+     * Mirror of the scheduler's own log (schedule.mjs scheduled_log) into the standard log:
+     * created / a follow-up got its time -> scheduled; cancelled, replied, you_wrote -> cancelled;
+     * failed / bounced -> delivery_failure. Sends are logged by mail.mjs; other events are skipped.
+     * `row` is the scheduled_mail row, `log` the agent's log details sealed with it.
+     */
+    recordScheduled({ entry, row, log }) {
+      const map = { created: 'scheduled', scheduled: 'scheduled', cancelled: 'cancelled', replied: 'cancelled', you_wrote: 'cancelled', failed: 'delivery_failure', bounced: 'delivery_failure' };
+      const event = map[entry.event];
+      if (!event || !row) return undefined;
+      try {
+        const d = entry.detail ?? {};
+        const fromThread = store.threadInfo(row.threadId) ?? {};
+        const reason = { replied: 'replied', you_wrote: 'you-wrote', bounced: 'bounced' }[entry.event] ?? d.reason ?? (entry.event === 'cancelled' ? 'by-you' : undefined);
+        const extra = {
+          sequenceId: entry.sequenceId,
+          step: row.step,
+          ...(event === 'scheduled' ? { sendAt: d.sendAt ?? d.dueAt ?? d.firstFollowUp ?? row.sendAt, kind: row.kind === 'followup' || d.kind === 'external' ? 'follow_up' : row.kind } : {}),
+          ...(d.followUps?.length ? { followUps: d.followUps } : {}),
+          ...(reason ? { reason } : {}),
+          ...(d.cancelled ? { stopped: d.cancelled } : {}),
+          ...(d.error ? { error: d.error } : {}),
+          ...(d.from ? { from: d.from } : {}),
+          ...(log?.note ? { note: log.note } : {}),
+        };
+        return store.add({
+          at: new Date().toISOString(),
+          event,
+          status: defaultStatus(event),
+          company: log?.company ?? fromThread.company,
+          role: log?.role ?? fromThread.role,
+          account: row.account,
+          recipients: row.recipients,
+          subject: row.subject,
+          messageId: d.messageId,
+          threadId: row.threadId,
+          attachments: (row.attachments ?? []).map((a) => ({ ...(/^att_/.test(a) ? { id: a } : {}), name: a })),
+          origin: 'server',
+          keyName: row.keyName,
+          via: 'scheduler',
+          extra,
+          dedupe: `sched|${entry.mailId ?? entry.sequenceId}|${entry.event}|${row.step ?? 0}`,
+        });
+      } catch {
+        return undefined;
+      }
+    },
+
+    /**
+     * An application saved by the extension (job-data collection `applications`): a new row or a
+     * status change becomes portal_application / interview / offer / rejection / note. Never throws.
+     */
+    recordApplication(item, prev) {
+      try {
+        if (!item?.id || !item.status || prev?.status === item.status) return undefined;
+        const event = APPLICATION_EVENTS[item.status];
+        if (!event) return undefined;
+        const extra = { applicationId: item.id, url: item.url, ats: item.ats, source: item.source, notes: item.notes, ...(event === 'note' ? { kind: item.status } : {}) };
+        return store.add({
+          at: isoOrNull(item.updatedAt) ?? new Date().toISOString(),
+          event,
+          status: 'done',
+          company: str(item.company),
+          role: str(item.title),
+          origin: 'server',
+          via: 'extension',
+          extra: Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined && v !== null && v !== '')),
+          dedupe: `app|${item.id}|${item.status}`,
+        });
+      } catch {
+        return undefined;
+      }
+    },
+
     /** Search the log (mail:read). A key limited to some accounts sees their rows and rows with no account. */
     list(principal, filters = {}) {
       requireScope(principal, 'mail:read');
@@ -128,7 +284,7 @@ export function createAppLog({ secrets }) {
       const id = store.add({
         at: isoOrNull(at) ?? new Date().toISOString(),
         event: l.event,
-        status: l.status,
+        status: l.status ?? defaultStatus(l.event),
         company: l.company,
         role: l.role,
         account: email,
@@ -159,7 +315,8 @@ export function createAppLog({ secrets }) {
       const problems = [];
       rows.forEach((row, i) => {
         if (!row || typeof row !== 'object' || Array.isArray(row)) return void problems.push(`row ${i}: not an object`);
-        const event = str(row.event)?.toLowerCase().replace(/[\s-]+/g, '_') ?? 'imported';
+        const original = str(row.event);
+        const event = standardEvent(original) ?? 'note';
         const account = str(row.account ?? row.from)?.toLowerCase();
         const messageId = str(row.message_id ?? row.messageId ?? row.reply_message_id);
         const at =
@@ -172,11 +329,15 @@ export function createAppLog({ secrets }) {
         const used = new Set(['event', 'status', 'company', 'role', 'account', 'to', 'cc', 'bcc', 'subject', 'message_id', 'thread_id', 'attachments', 'sent_ist', 'sent_epoch_ms']);
         const extra = Object.fromEntries(Object.entries(row).filter(([k, v]) => !used.has(k) && v !== undefined && v !== null && v !== ''));
         if (!at) extra.time_unknown = true;
+        if (original && slug(original) !== event) extra.original_event = original;
+        const status = standardStatus(row.status) ?? defaultStatus(event);
+        if (row.status && slug(row.status) !== status) extra.original_status = row.status;
+        if (event === 'note' && original) extra.kind = slug(original);
         const dedupe = messageId && account ? `${account}|${messageId}|${event}` : `import|${createHash('sha256').update(JSON.stringify(row)).digest('hex').slice(0, 32)}`;
         const id = store.add({
           at: at ?? '1970-01-01T00:00:00.000Z',
           event,
-          status: str(row.status),
+          status,
           company: str(row.company),
           role: str(row.role),
           account,

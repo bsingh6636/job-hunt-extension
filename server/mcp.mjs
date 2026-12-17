@@ -40,9 +40,9 @@ export const INSTRUCTIONS = `Job-hunt mail server: the user's Gmail accounts, sc
 
 Rules:
 1. Resumes: get an attachment id with one shell command on the laptop, \`npm --prefix ~/projects/job-hunt-extension run attach -- <resume.pdf>\` (prints att_...; uploads only if the server lacks that exact file), or reuse one from list_attachments. Pass ids in \`attachments\`. Never paste file contents into a tool call.
-2. Logging: every mail sent through this server is logged automatically. Add company, role and event in the same call with \`log\`, e.g. log: {"event": "application", "company": "Acme", "role": "Backend Engineer"}. Do not log a sent mail again, and do not write to other log files.
+2. Logging: the server keeps the only job-search log, in one standard. Sends, replies, scheduled mail, follow-ups, cancels, bounces and recruiter replies are logged automatically. Add company, role and event in the same call with \`log\`, e.g. log: {"event": "application", "company": "Acme", "role": "Backend Engineer"} (event on a mail: application | follow_up | reply | mail). Do not log a sent mail again, and do not write to any other log file.
 3. Before applying or following up, check search_log (company or recipient) so nobody is mailed twice.
-4. Something that did not go through this server (sent from Gmail by hand, a call, an interview, a rejection): add_log_entry.
+4. Something that did not go through this server: add_log_entry with a standard event (application, follow_up, recruiter_reply, portal_application, interview, offer, rejection, call, note).
 5. Write like a person typing in Gmail: plain text, short paragraphs, no markdown. Replies quote the original automatically.
 6. Send only what the user approved; when unsure, create a draft (create_draft, or reply without send).`;
 

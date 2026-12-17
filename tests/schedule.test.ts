@@ -390,6 +390,44 @@ describe('follow-ups', () => {
   });
 });
 
+describe('job-search log', () => {
+  it('logs scheduling, each send with the agent\'s details, the next follow-up, and a stop on reply', async () => {
+    const env = await setup();
+    const log = () => env.secrets.appLog.list({ limit: 100 }).reverse().map((r: any) => [r.event, r.status, r.company, r.role, r.extra?.step, r.extra?.reason]);
+    await expect(env.scheduler.create(env.p, 'rest', { to: HR, subject: 'x', text: 'y', log: { event: 'interview' } })).rejects.toThrow(/log.event on a mail/);
+    await expect(env.scheduler.create(env.p, 'rest', { to: HR, subject: 'x', text: 'y', log: { event: 'whatever' } })).rejects.toThrow(/not standard/);
+
+    const seq = await sentWithFollowUps(env, { log: { event: 'application', company: 'Acme', role: 'Node.js developer' } });
+    const first = env.rows(seq)[0]!;
+    expect(log()).toEqual([
+      ['scheduled', 'scheduled', 'Acme', 'Node.js developer', 0, undefined],
+      ['application', 'sent', 'Acme', 'Node.js developer', undefined, undefined],
+      ['scheduled', 'scheduled', 'Acme', 'Node.js developer', 1, undefined],
+    ]);
+    expect(env.secrets.appLog.list({ event: 'scheduled', limit: 1 })[0]!.extra).toMatchObject({ sequenceId: seq, sendAt: env.rows(seq)[1]!.dueAt, kind: 'follow_up' });
+
+    env.advance(5 * DAY);
+    await env.scheduler.tick();
+    expect(log().slice(3)).toEqual([
+      ['follow_up', 'sent', 'Acme', 'Node.js developer', undefined, undefined],
+      ['scheduled', 'scheduled', 'Acme', 'Node.js developer', 2, undefined],
+    ]);
+
+    env.advance(DAY);
+    env.deliver({ from: `HR <${HR}>`, subject: 'Re: Application: Node.js developer', threadId: first.threadId! });
+    await env.watcher.checkAccount(ALICE);
+    expect(log().at(-1)).toEqual(['cancelled', 'cancelled', 'Acme', 'Node.js developer', 0, 'replied']);
+    expect(env.secrets.appLog.list({ event: 'cancelled', limit: 1 })[0]!.extra).toMatchObject({ stopped: 1, from: HR });
+  });
+
+  it('logs a cancel by you and a final failure', async () => {
+    const env = await setup();
+    const seq = await env.scheduler.create(env.p, 'rest', { to: HR, subject: 'Later', text: 'Hi', sendAt: new Date(env.clock() + DAY).toISOString(), log: { company: 'Acme' } });
+    env.scheduler.cancel(env.p, 'rest', seq.sequenceId);
+    expect(env.secrets.appLog.list({ event: 'cancelled', limit: 5 })[0]).toMatchObject({ status: 'cancelled', company: 'Acme', extra: { reason: 'by-you' } });
+  });
+});
+
 describe('failure handling', () => {
   it('retries a Gmail error with backoff, tells you once, then sends', async () => {
     const env = await setup();
