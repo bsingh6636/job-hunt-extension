@@ -21,8 +21,8 @@ export const LINKEDIN_HOSTS = ['https://www.linkedin.com/*'];
 /** WhatsApp Web, for job posts in group chats. Read-only: the script never types or sends. */
 export const WHATSAPP_HOSTS = ['https://web.whatsapp.com/*'];
 
-/** The local storage server (server/index.mjs). */
-export const SERVER_HOSTS = ['http://127.0.0.1/*', 'http://localhost/*'];
+/** The storage server (server/index.mjs): the deployed one on the temp box, or a local one. */
+export const SERVER_HOSTS = ['https://jobhunt.brijeshhq.com/*', 'http://127.0.0.1/*', 'http://localhost/*'];
 
 export default defineManifest({
   manifest_version: 3,

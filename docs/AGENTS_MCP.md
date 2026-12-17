@@ -19,6 +19,10 @@ The agent sees only the tools its key allows:
 | Tool | Scope | Purpose |
 | --- | --- | --- |
 | `list_accounts` | mail:read | Accounts this key may use, with status |
+| (on connect) | | The server's MCP `instructions` give every agent the rules: attach by id via `npm run attach`, log with `log` in the same call, check `search_log` before mailing, `add_log_entry` for anything outside the server, plain text, draft when unsure |
+| `list_attachments` | mail:read | Uploaded files (resumes): id `att_...`, name, size, pages, details (label, library path, category, skills, tags, note), how often sent and to whom last |
+| `search_log` | mail:read | The job-search log (see below): did I apply to X, which resume went to Y |
+| `add_log_entry` | mail:draft | Log an event that did not go through the server (manual Gmail send, call, interview, rejection) |
 | `search_mail` | mail:read | Gmail search syntax; headers and snippets |
 | `read_message` | mail:read | Headers, plain-text body, attachment list |
 | `read_thread` | mail:read | The whole conversation |
@@ -128,7 +132,48 @@ sqlite3 -header -column $DB "SELECT at, key_name, via, action, target, ok, error
 | `GET /api/mail/events` | `?after&limit&account` | mail:read |
 | `GET /api/mail/events/stream` | `?after` (or `Last-Event-ID`) | mail:read |
 
-`to`, `cc` and `bcc` take `"a@x.com, Name <b@y.com>"` or an array of addresses. `attachments` are file names inside `JOBHUNT_ATTACHMENTS_DIR`, for example `["resume.pdf"]`. Attachments are off when that variable is unset.
+`to`, `cc` and `bcc` take `"a@x.com, Name <b@y.com>"` or an array of addresses. `attachments` are uploaded attachment ids (`["att_3f9c0a1b2c3d4e5f"]`) or file names inside `JOBHUNT_ATTACHMENTS_DIR` (`["resume.pdf"]`). Attachments are off when that variable is unset.
+
+### Attaching a resume
+
+On the laptop, one shell call per file (bytes go from disk to the server, never through the agent's context):
+
+```bash
+npm --prefix ~/projects/job-hunt-extension run attach -- ~/Downloads/resume/01_Active_Resumes/<file>.pdf [--label "MERN full stack"] [--role X] [--tags a,b] [--note X] [--link URL]
+# att_3f9c0a1b2c3d4e5f  <file>.pdf  new  (1 pages, 60 KB)          (or: already on server)
+```
+
+Then pass the id in `attachments` of `send_mail`, `reply`, `create_draft` or `schedule_mail` (follow-ups too). The id is the first 16 hex digits of SHA-256(file name, NUL, bytes): the same file under the same name always has the same id, and a renamed copy is a different attachment (the name is what the recruiter sees). The server stores each once: uploading one it already has writes no file and answers `existed: true`, merging any new details, so there is no separate check call; just upload.
+
+Details, for choosing a resume: the server reads the PDF's page count and title and keeps `sha256`, `size`, `uploadedBy`; the CLI adds the flags above and, for a file inside the resume library, its library path (`source`), `category` and `skills` from `00_Master_Index/resume_graph.json`. `list_attachments` also shows `usage` (`timesSent`, `lastSentAt`, `lastCompany`, `lastTo`) from the log.
+
+| Method and path | Scope | |
+| --- | --- | --- |
+| `POST /api/mail/attachments?name=<file name>&details=<json>` | mail:draft | body = raw file bytes (pdf, doc, docx, txt, md, png, jpg; at most 20 MB; a `.pdf` must start with `%PDF-`). `details`: `{label, note, source, category, role, link, tags[], skills[]}`. 201 `{id, name, sha256, size, pages?, title?, details, existed: false, ...}`, or 200 with `existed: true` |
+| `GET /api/mail/attachments` | mail:read | every uploaded file, newest first, with `usage` |
+
+The CLI reads the server from `JOBHUNT_URL` (default `https://jobhunt.brijeshhq.com`) and the key from `JOBHUNT_KEY`, else the file `JOBHUNT_KEY_FILE`, else `~/.config/jobhunt/claude-code.key`. Scheduling a mail with an unknown id, or while attachments are off, fails at once (400/404) instead of when the mail is due. Files live in `<JOBHUNT_ATTACHMENTS_DIR>/by-id/<id>/<name>` with `.meta.json` next to it; on the temp box that is `/srv/app/server/data/attachments`, inside the persisted data volume.
+
+## The job-search log (one place)
+
+The server keeps the only log (table `app_log` in `secrets.sqlite`, in every backup):
+
+- **Every mail sent through the server is logged automatically**: send, reply, sent draft, scheduled mail and each follow-up, with account, recipients, subject, message and thread ids and attachments (id, name, size, sha256). Never log a sent mail again.
+- Add company, role and event **in the same call** with `log`: `"log": {"event": "application", "company": "Acme", "role": "Backend Engineer", "note": "...", "leadId": "..."}` on `send_mail`, `reply`, `send_draft`, `schedule_mail` (its follow-ups are logged as `follow_up` with the same company and role). Without `log`, a new mail is logged as `mail` and a reply as `reply`; replies and follow-ups take company and role from the thread.
+- Mail that arrives in a logged thread is logged as `recruiter_reply` by the watcher.
+- Anything else (a mail sent from Gmail by hand, a call, an interview, a rejection, a portal application): `add_log_entry` / `POST /api/mail/log`.
+- Older logs: `npm run log -- import <file.jsonl>` (one JSON object per line, the resume library's `Job_Application_Email_Log.jsonl` format). Safe to run again: rows with the same account + message id + event, or identical rows, are skipped.
+- Terminal: `npm run log -- search [text] [--company X] [--to X] [--event X] [--limit N]`.
+
+| Method and path | Scope | |
+| --- | --- | --- |
+| `GET /api/mail/log` | mail:read | `?q&company&to&event&threadId&attachment&after&before&account&limit` (text filters are case-insensitive substrings), newest first. A key limited to some accounts sees their rows and rows with no account |
+| `POST /api/mail/log` | mail:draft | `{event, at?, company?, role?, account?, to?, subject?, messageId?, threadId?, note?, ...}` |
+| `POST /api/mail/log/import` | mail:draft | `{rows: [...]}`, at most 2000 per call; returns `{added, skipped, problems, total}` |
+
+Row: `{id, at, event, status, company, role, account, recipients[], subject, messageId, threadId, attachments[], origin: server | manual | import, keyName, extra}`.
+
+### Errors
 
 Errors come back as `{ "error": "..." }` with these statuses:
 

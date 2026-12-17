@@ -316,5 +316,5 @@ export const DEFAULT_SETTINGS: Settings = {
     expand: true,
   },
   autofill: { fillEmptyOnly: true, highlight: true },
-  storage: { serverUrl: 'http://127.0.0.1:4777', apiKey: '' },
+  storage: { serverUrl: 'https://jobhunt.brijeshhq.com', apiKey: '' },
 };

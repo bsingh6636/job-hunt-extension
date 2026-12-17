@@ -16,7 +16,35 @@ import { HttpError, send } from './http.mjs';
 
 const account = z.string().optional().describe('Gmail address to use. Optional when the key can use only one connected account.');
 const addresses = z.union([z.string(), z.array(z.string())]).optional().describe('"a@x.com, Name <b@y.com>" or an array of those');
-const attachments = z.array(z.string()).optional().describe('file names inside the server\'s attachments folder (JOBHUNT_ATTACHMENTS_DIR)');
+const attachments = z
+  .array(z.string())
+  .optional()
+  .describe('attachment ids (att_..., from list_attachments or `npm run attach -- <file>` on the laptop, which prints the id and uploads only if the server lacks that file) or file names inside the server\'s attachments folder');
+
+const log = z
+  .object({
+    event: z.string().optional().describe('application | follow_up | reply | interview | rejection | note ...; default: mail (new) or reply'),
+    company: z.string().optional(),
+    role: z.string().optional(),
+    note: z.string().optional(),
+  })
+  .passthrough()
+  .optional()
+  .describe('job-search log details for this mail (lead ids, source post, link ... allowed too). Every sent mail is logged on the server automatically, with recipients, subject, ids and attachments; this adds company/role/event in the same call. Never log it again separately. Replies and follow-ups inherit company and role from the thread.');
+
+/**
+ * Sent to every MCP client when it connects (the `instructions` of initialize), so any agent
+ * (Claude Code, Codex, ...) learns the rules without reading this repo. Keep it short.
+ */
+export const INSTRUCTIONS = `Job-hunt mail server: the user's Gmail accounts, scheduled mail, uploaded resumes and the one job-search log.
+
+Rules:
+1. Resumes: get an attachment id with one shell command on the laptop, \`npm --prefix ~/projects/job-hunt-extension run attach -- <resume.pdf>\` (prints att_...; uploads only if the server lacks that exact file), or reuse one from list_attachments. Pass ids in \`attachments\`. Never paste file contents into a tool call.
+2. Logging: every mail sent through this server is logged automatically. Add company, role and event in the same call with \`log\`, e.g. log: {"event": "application", "company": "Acme", "role": "Backend Engineer"}. Do not log a sent mail again, and do not write to other log files.
+3. Before applying or following up, check search_log (company or recipient) so nobody is mailed twice.
+4. Something that did not go through this server (sent from Gmail by hand, a call, an interview, a rejection): add_log_entry.
+5. Write like a person typing in Gmail: plain text, short paragraphs, no markdown. Replies quote the original automatically.
+6. Send only what the user approved; when unsure, create a draft (create_draft, or reply without send).`;
 
 /** Shown on every tool that writes mail, because agents read tool descriptions. */
 const WRITING =
@@ -48,6 +76,35 @@ export function toolDefinitions(mail, principal, { scheduler, notifier, discord 
       description: 'List the Gmail accounts this key may use, with status (connected / needs_reauth).',
       input: {},
       run: () => mail.accounts(principal),
+      readOnly: true,
+    },
+    {
+      name: 'list_attachments',
+      scope: 'mail:read',
+      description:
+        'Files uploaded to the server (resumes), newest first: id (att_...), name, size. Pass an id in attachments. To add a file, run `npm run attach -- <file>` in job-hunt-extension on the laptop: it prints the id and sends nothing new when the server already has that exact file. Never paste file contents into a tool call.',
+      input: {},
+      run: () => mail.listAttachments(principal),
+      readOnly: true,
+    },
+    {
+      name: 'search_log',
+      scope: 'mail:read',
+      description:
+        'The job-search log, newest first: every mail sent through this server (automatic), recruiter replies in those threads, imported history and events added by hand. Use it to answer "did I apply to X?", "which resume did I send to Y?", "what is pending?". Filters are case-insensitive substrings.',
+      input: {
+        q: z.string().optional().describe('matches company, role, subject, recipients and notes'),
+        company: z.string().optional(),
+        to: z.string().optional().describe('recipient address or domain'),
+        event: z.string().optional(),
+        threadId: z.string().optional(),
+        attachment: z.string().optional().describe('attachment id or file name'),
+        after: z.string().optional().describe('ISO date, inclusive'),
+        before: z.string().optional(),
+        account: z.string().optional(),
+        limit: z.number().int().min(1).max(1000).optional(),
+      },
+      run: (a) => mail.logList(principal, a),
       readOnly: true,
     },
     {
@@ -112,21 +169,41 @@ export function toolDefinitions(mail, principal, { scheduler, notifier, discord 
         cc: addresses,
         send: z.boolean().optional().describe('true = send now; false/omitted = draft'),
         attachments,
+        log,
       },
       run: (a) => mail.reply(principal, VIA, a),
+    },
+    {
+      name: 'add_log_entry',
+      scope: 'mail:draft',
+      description:
+        'Add an event to the job-search log that did not go through this server: a mail sent from Gmail by hand, a call, an interview, a rejection, a portal application. Mail sent through the server is already logged; do not add it again.',
+      input: {
+        event: z.string().describe('application | interview | rejection | offer | call | note | ...'),
+        at: z.string().optional().describe('ISO time; default now'),
+        company: z.string().optional(),
+        role: z.string().optional(),
+        account: z.string().optional(),
+        to: addresses,
+        subject: z.string().optional(),
+        messageId: z.string().optional(),
+        threadId: z.string().optional(),
+        note: z.string().optional(),
+      },
+      run: (a) => mail.logAdd(principal, VIA, a),
     },
     {
       name: 'send_mail',
       scope: 'mail:send',
       description: `Send a new email now. Counts toward the key's daily cap; recipient allow/block rules apply.${WRITING}`,
-      input: { account, to: addresses, cc: addresses, bcc: addresses, subject: z.string(), text, html: z.string().optional(), attachments, exact },
+      input: { account, to: addresses, cc: addresses, bcc: addresses, subject: z.string(), text, html: z.string().optional(), attachments, exact, log },
       run: (a) => mail.send(principal, VIA, a),
     },
     {
       name: 'send_draft',
       scope: 'mail:send',
       description: 'Send an existing draft.',
-      input: { account, draftId: z.string() },
+      input: { account, draftId: z.string(), log },
       run: (a) => mail.sendDraft(principal, VIA, a),
     },
     {
@@ -178,6 +255,7 @@ export function toolDefinitions(mail, principal, { scheduler, notifier, discord 
           followUps,
           stopIf,
           allowDuplicate: z.boolean().optional().describe('allow a second open schedule to the same people with the same subject'),
+          log,
         },
         run: (a) => scheduler.create(principal, VIA, a),
       },
@@ -267,7 +345,7 @@ export function toolDefinitions(mail, principal, { scheduler, notifier, discord 
 }
 
 function buildServer(mail, principal, extras) {
-  const server = new McpServer({ name: 'jobhunt-mail', version: '0.1.0' });
+  const server = new McpServer({ name: 'jobhunt-mail', version: '0.1.0' }, { instructions: INSTRUCTIONS });
   for (const t of toolDefinitions(mail, principal, extras)) {
     server.registerTool(
       t.name,

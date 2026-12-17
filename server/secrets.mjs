@@ -224,6 +224,32 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       message_id TEXT NOT NULL,
       PRIMARY KEY (account, message_id)
     );
+    -- The one job-search log (applog.mjs): every mail sent through the server is written here by
+    -- mail.mjs, agents add company/role in the same call, and other events (a recruiter call, a
+    -- mail sent by hand) are added with POST /api/mail/log. Older logs are imported once.
+    CREATE TABLE IF NOT EXISTS app_log (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      at          TEXT NOT NULL,                -- when it happened (sent / received time)
+      event       TEXT NOT NULL,                -- application | follow_up | reply | recruiter_reply | delivery_failure | note | mail | ...
+      status      TEXT,                         -- sent | received | failed | ... (free text from imports)
+      company     TEXT,
+      role        TEXT,
+      account     TEXT,                         -- our Gmail address
+      recipients  TEXT,                         -- JSON array of bare addresses (to + cc + bcc), or the sender for received mail
+      subject     TEXT,
+      message_id  TEXT,
+      thread_id   TEXT,
+      attachments TEXT,                         -- JSON [{id?, name, size?, sha256?}]
+      origin      TEXT NOT NULL,                -- server | manual | import
+      key_name    TEXT,
+      via         TEXT,
+      extra       TEXT,                         -- JSON: note, lead ids, source post, link, anything else
+      created_at  TEXT NOT NULL,
+      dedupe      TEXT UNIQUE                   -- account|message|event, so a mail or an import row is never logged twice
+    );
+    CREATE INDEX IF NOT EXISTS app_log_at ON app_log(at);
+    CREATE INDEX IF NOT EXISTS app_log_thread ON app_log(thread_id);
+    CREATE INDEX IF NOT EXISTS app_log_company ON app_log(company COLLATE NOCASE);
     -- One-time Sent-folder backfill per account; next_page_token resumes it after a restart.
     CREATE TABLE IF NOT EXISTS contact_backfill (
       account         TEXT PRIMARY KEY,
@@ -549,6 +575,86 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
           .all(...args)
           .map((r) => ({ id: r.id, at: r.at, mailId: r.mail_id, sequenceId: r.sequence_id, account: r.account, event: r.event, detail: parseJson(r.detail, null) }));
       },
+    },
+
+    /** The job-search log (applog.mjs builds the rows and checks input). */
+    appLog: {
+      /** Insert one row; returns its id, or undefined when a row with the same `dedupe` exists. */
+      add(r) {
+        const res = db
+          .prepare(
+            `INSERT OR IGNORE INTO app_log (at, event, status, company, role, account, recipients, subject, message_id, thread_id, attachments, origin, key_name, via, extra, created_at, dedupe)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(r.at, r.event, r.status ?? null, r.company ?? null, r.role ?? null, r.account ?? null, json(r.recipients ?? []), r.subject ?? null, r.messageId ?? null, r.threadId ?? null, json(r.attachments ?? []), r.origin, r.keyName ?? null, r.via ?? null, json(r.extra && Object.keys(r.extra).length ? r.extra : null), iso(now()), r.dedupe ?? null);
+        return res.changes ? Number(res.lastInsertRowid) : undefined;
+      },
+      /** Company and role of the earliest row in a thread, so replies and follow-ups inherit them. */
+      threadInfo(threadId) {
+        if (!threadId) return undefined;
+        const r = db.prepare(`SELECT company, role FROM app_log WHERE thread_id = ? AND (company IS NOT NULL OR role IS NOT NULL) ORDER BY at LIMIT 1`).get(threadId);
+        return r ? { company: r.company ?? undefined, role: r.role ?? undefined } : undefined;
+      },
+      /** Newest first. Text filters are case-insensitive substrings. */
+      list({ q, company, to, threadId, event, account, accounts, after, before, attachment, limit = 50 } = {}) {
+        const where = [];
+        const args = [];
+        const like = (col, v) => (where.push(`${col} LIKE ? ESCAPE '\\' COLLATE NOCASE`), args.push(`%${likeEscape(v)}%`));
+        if (q) (where.push(`(company LIKE ? ESCAPE '\\' OR role LIKE ? ESCAPE '\\' OR subject LIKE ? ESCAPE '\\' OR recipients LIKE ? ESCAPE '\\' OR extra LIKE ? ESCAPE '\\')`), args.push(...Array(5).fill(`%${likeEscape(q)}%`)));
+        if (company) like('company', company);
+        if (to) like('recipients', to);
+        if (attachment) like('attachments', attachment);
+        if (threadId) (where.push('thread_id = ?'), args.push(threadId));
+        if (event) (where.push('event = ?'), args.push(event));
+        if (account) (where.push('account = ?'), args.push(account));
+        if (accounts && !accounts.includes('*')) (where.push(`(account IS NULL OR account IN (${accounts.map(() => '?').join(',') || "''"}))`), args.push(...accounts));
+        if (after) (where.push('at >= ?'), args.push(after));
+        if (before) (where.push('at < ?'), args.push(before));
+        args.push(Math.min(Math.max(Number(limit) || 50, 1), 1000));
+        return db
+          .prepare(`SELECT * FROM app_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY at DESC, id DESC LIMIT ?`)
+          .all(...args)
+          .map((r) => ({
+            id: r.id,
+            at: r.at,
+            event: r.event,
+            status: r.status ?? undefined,
+            company: r.company ?? undefined,
+            role: r.role ?? undefined,
+            account: r.account ?? undefined,
+            recipients: parseJson(r.recipients, []),
+            subject: r.subject ?? undefined,
+            messageId: r.message_id ?? undefined,
+            threadId: r.thread_id ?? undefined,
+            attachments: parseJson(r.attachments, []),
+            origin: r.origin,
+            keyName: r.key_name ?? undefined,
+            extra: parseJson(r.extra, undefined),
+          }));
+      },
+      /**
+       * Per attachment id or file name: how often it was sent, and the last time and company.
+       * `accounts` (the key's allow-list) limits it to rows the key may see, as in list().
+       */
+      attachmentUsage({ accounts } = {}) {
+        const out = new Map();
+        const limit = accounts && !accounts.includes('*');
+        const where = limit ? ` AND (account IS NULL OR account IN (${accounts.map(() => '?').join(',') || "''"}))` : '';
+        for (const r of db.prepare(`SELECT at, company, recipients, attachments FROM app_log WHERE attachments IS NOT NULL AND attachments != '[]'${where} ORDER BY at`).all(...(limit ? accounts : []))) {
+          for (const a of parseJson(r.attachments, [])) {
+            for (const k of [a.id, a.name].filter(Boolean)) {
+              const u = out.get(k) ?? { timesSent: 0 };
+              u.timesSent += 1;
+              u.lastSentAt = r.at;
+              u.lastCompany = r.company ?? undefined;
+              u.lastTo = parseJson(r.recipients, [])[0];
+              out.set(k, u);
+            }
+          }
+        }
+        return out;
+      },
+      count: () => db.prepare('SELECT COUNT(*) AS n FROM app_log').get().n,
     },
 
     /** Notification history by channel (notify.mjs). */

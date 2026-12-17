@@ -58,6 +58,25 @@ export function readJson(req, { limit = 64 * 1024 * 1024 } = {}) {
   });
 }
 
+/** The raw request body as a Buffer (file uploads). */
+export function readBody(req, { limit }) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new HttpError(413, `body larger than ${limit} bytes`));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
 /** Parse the Cookie header into a plain object. */
 export function cookies(req) {
   const out = {};

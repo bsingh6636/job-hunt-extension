@@ -36,6 +36,7 @@ let secrets: ReturnType<typeof createSecretStore>;
 let auth: ReturnType<typeof createAuth>;
 let watcher: ReturnType<typeof createWatcher>;
 let alerts: ReturnType<typeof createAlerts>;
+let mailForWatcher: ReturnType<typeof createMail>;
 const BOT_TOKEN = '987654321:AAFakeDashboardTokenOnly_abcdefghijklmn';
 const telegramSent: string[] = [];
 /** Minimal fake Bot API for the dashboard routes; alerts.test.ts covers Telegram itself. */
@@ -107,6 +108,7 @@ beforeAll(async () => {
   const oauth = createOAuth({ client: config.google, redirectUri: config.googleRedirectUri, secrets, sealer: createSealer(randomBytes(32)), fetch: google.fetch });
   const gmail = createGmailClient({ oauth, fetch: google.fetch });
   const mail = createMail({ secrets, gmail, attachmentsDir: config.attachmentsDir });
+  mailForWatcher = mail;
   const sealer = createSealer(randomBytes(32));
   const telegram = createTelegram({ secrets, sealer, fetch: telegramFetch });
   alerts = createAlerts({ secrets, telegram });
@@ -390,6 +392,120 @@ describe('reading and writing mail', () => {
     expect(Buffer.from(google.mailbox(ALICE).drafts.get(ok.body.draftId)!.raw, 'base64url').toString()).toContain('filename="resume.pdf"');
     const escape = await call('POST', '/api/mail/drafts', { key: drafter, body: { account: ALICE, to: 'hr@acme.example', subject: 'x', attachments: ['../outside.txt'] } });
     expect(escape.status).toBe(403);
+  });
+
+  it('stores an uploaded resume once per name + content, with details, and attaches it by id', async () => {
+    const drafter = key({ name: 'uploader', scopes: ['mail:draft', 'mail:read'] });
+    const reader = key({ name: 'upload-reader', scopes: ['mail:read'] });
+    const pdf = Buffer.from('%PDF-1.7\n1 0 obj << /Type /Page >> endobj\n/Title (Brijesh Resume)\nunique resume content for upload test\n%%EOF');
+    const upload = (k: string, name: string, data: Buffer, details?: object) => {
+      const qs = new URLSearchParams({ name, ...(details ? { details: JSON.stringify(details) } : {}) });
+      return fetch(`${base}/api/mail/attachments?${qs}`, { method: 'POST', headers: { authorization: `Bearer ${k}` }, body: new Uint8Array(data) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+    };
+
+    const first = await upload(drafter, 'Brijesh Resume.pdf', pdf, { label: 'MERN', skills: ['react', 'node.js'], source: '01_Active_Resumes/x.pdf' });
+    expect(first.status).toBe(201);
+    expect(first.body).toMatchObject({ name: 'Brijesh Resume.pdf', size: pdf.length, existed: false, pages: 1, title: 'Brijesh Resume', uploadedBy: 'uploader', contentType: 'application/pdf' });
+    expect(first.body.details).toEqual({ label: 'MERN', skills: ['react', 'node.js'], source: '01_Active_Resumes/x.pdf' });
+    expect(first.body.id).toMatch(/^att_[0-9a-f]{16}$/);
+    expect(first.body.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // Same name + bytes: no new file, same id; new details are merged in.
+    const again = await upload(drafter, 'Brijesh Resume.pdf', pdf, { note: 'best for startups' });
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ id: first.body.id, existed: true });
+    expect(again.body.details).toMatchObject({ label: 'MERN', note: 'best for startups' });
+    // Same bytes, another name: another attachment (the name is what the recruiter sees).
+    const renamed = await upload(drafter, 'renamed.pdf', pdf);
+    expect(renamed.status).toBe(201);
+    expect(renamed.body.id).not.toBe(first.body.id);
+    expect(renamed.body.sha256).toBe(first.body.sha256);
+
+    expect((await upload(reader, 'x.pdf', pdf)).status).toBe(403); // upload needs mail:draft
+    expect((await upload(drafter, 'x.exe', pdf)).status).toBe(400);
+    expect((await upload(drafter, 'fake.pdf', Buffer.from('not a pdf'))).status).toBe(400);
+    expect((await upload(drafter, 'x.pdf', pdf, { skills: 'x'.repeat(70) })).status).toBe(400);
+    expect((await upload(drafter, '../../escape.pdf', Buffer.from('%PDF-1.4 other'))).body.name).toBe('escape.pdf');
+
+    const list = await call('GET', '/api/mail/attachments', { key: reader });
+    expect(list.body.find((a: any) => a.id === first.body.id)).toMatchObject({ details: { label: 'MERN' }, usage: { timesSent: 0 } });
+
+    const draft = await call('POST', '/api/mail/drafts', { key: drafter, body: { account: ALICE, to: 'hr@acme.example', subject: 'CV', text: 'attached', attachments: [first.body.id] } });
+    expect(draft.status).toBe(201);
+    const raw = Buffer.from(google.mailbox(ALICE).drafts.get(draft.body.draftId)!.raw, 'base64url').toString();
+    expect(raw).toContain('filename="Brijesh Resume.pdf"');
+    expect(raw).toContain(pdf.toString('base64').slice(0, 40));
+
+    const missing = await call('POST', '/api/mail/drafts', { key: drafter, body: { account: ALICE, to: 'hr@acme.example', subject: 'x', attachments: ['att_0000000000000000'] } });
+    expect(missing.status).toBe(404);
+    expect(missing.body.error).toMatch(/upload it first/);
+
+    // Sending it is logged with the file, and the list shows it was used.
+    const sender = key({ name: 'resume-sender', scopes: ['mail:read', 'mail:send', 'mail:draft'] });
+    const sent = await call('POST', '/api/mail/send', { key: sender, body: { account: ALICE, to: 'jobs@resume.example', subject: 'Backend role', text: 'CV attached', attachments: [first.body.id], log: { event: 'application', company: 'Resume Co', role: 'Backend' } } });
+    expect(sent.status).toBe(200);
+    const used = (await call('GET', '/api/mail/attachments', { key: reader })).body.find((a: any) => a.id === first.body.id);
+    expect(used.usage).toMatchObject({ timesSent: 1, lastCompany: 'Resume Co', lastTo: 'jobs@resume.example' });
+    // A key limited to another account does not see where Alice sent it.
+    const bobReader = key({ name: 'upload-bob', scopes: ['mail:read'], accounts: [BOB] });
+    expect((await call('GET', '/api/mail/attachments', { key: bobReader })).body.find((a: any) => a.id === first.body.id).usage).toEqual({ timesSent: 0 });
+  });
+
+  it('keeps one job-search log: sends are logged automatically, replies inherit the company, manual rows and imports', async () => {
+    const sender = key({ name: 'log-sender', scopes: ['mail:read', 'mail:send', 'mail:draft'] });
+    const reader = key({ name: 'log-reader', scopes: ['mail:read'] });
+    const bobOnly = key({ name: 'log-bob', scopes: ['mail:read'], accounts: [BOB] });
+
+    // A send with log details in the same call.
+    const sent = await call('POST', '/api/mail/send', { key: sender, body: { account: ALICE, to: 'Priya <priya@logco.example>', subject: 'Frontend role', text: 'Hi', log: { event: 'application', company: 'LogCo', role: 'Frontend', leadId: 'L-7' } } });
+    expect(sent.status).toBe(200);
+    let rows = (await call('GET', '/api/mail/log?company=logco', { key: reader })).body;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ event: 'application', company: 'LogCo', role: 'Frontend', account: ALICE, recipients: ['priya@logco.example'], subject: 'Frontend role', messageId: sent.body.messageId, threadId: sent.body.threadId, origin: 'server', keyName: 'log-sender', extra: { leadId: 'L-7' } });
+
+    // A send without details is logged too (event "mail"); a bad log object is a 400 before sending.
+    const before = google.mailbox(ALICE).sent.length;
+    expect((await call('POST', '/api/mail/send', { key: sender, body: { account: ALICE, to: 'x@logco.example', subject: 's', text: 't', log: 'nope' } })).status).toBe(400);
+    expect(google.mailbox(ALICE).sent.length).toBe(before);
+    await call('POST', '/api/mail/send', { key: sender, body: { account: ALICE, to: 'plain@other.example', subject: 'Plain', text: 'Hi' } });
+    const plain = (await call('GET', '/api/mail/log?to=plain@other', { key: reader })).body[0];
+    expect(plain.event).toBe('mail');
+    expect(plain.company).toBeUndefined();
+
+    // Their answer, then our reply: the reply is logged as "reply" with LogCo from the thread.
+    const answer = google.deliver(ALICE, { from: 'Priya <priya@logco.example>', subject: 'Re: Frontend role', threadId: sent.body.threadId });
+    const reply = await call('POST', `/api/mail/messages/${answer}/reply`, { key: sender, body: { account: ALICE, text: 'Thanks', send: true } });
+    expect(reply.body.sent).toBe(true);
+    rows = (await call('GET', `/api/mail/log?threadId=${sent.body.threadId}`, { key: reader })).body;
+    expect(rows.map((r: any) => r.event)).toContain('reply');
+    expect(rows.find((r: any) => r.event === 'reply')).toMatchObject({ company: 'LogCo', role: 'Frontend' });
+
+    // The watcher logs mail that arrives in a logged thread as recruiter_reply.
+    await mailForWatcher.logIncoming(ALICE, [{ id: answer, threadId: sent.body.threadId, labelIds: ['INBOX'] }, { id: 'zzz', threadId: 'not-logged', labelIds: ['INBOX'] }]);
+    rows = (await call('GET', `/api/mail/log?event=recruiter_reply`, { key: reader })).body;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ company: 'LogCo', recipients: ['priya@logco.example'], messageId: answer });
+
+    // By hand: needs mail:draft and an event.
+    expect((await call('POST', '/api/mail/log', { key: reader, body: { event: 'call' } })).status).toBe(403);
+    expect((await call('POST', '/api/mail/log', { key: sender, body: { company: 'X' } })).status).toBe(400);
+    const manual = await call('POST', '/api/mail/log', { key: sender, body: { event: 'Interview', company: 'LogCo', at: '2026-12-20T10:00:00+05:30', note: 'round 1' } });
+    expect(manual.status).toBe(201);
+    expect((await call('GET', '/api/mail/log?event=interview', { key: reader })).body[0]).toMatchObject({ company: 'LogCo', at: '2026-12-20T04:30:00.000Z', origin: 'manual', extra: { note: 'round 1' } });
+
+    // Import: rows from the resume library's JSONL; a second run adds nothing.
+    const old = [
+      { company: 'Kloudrac', event: 'application', status: 'gmail_sent_verified', sent_ist: '2026-10-16T19:23:52.000+05:30', account: ALICE, to: 'hgoel@kloudrac.example', cc: 'k@kloudrac.example', subject: 'Application', message_id: 'old1', thread_id: 'oldt1', attachments: [{ name: 'Kloudrac.pdf', bytes: 46903 }], follow_up: 'completed' },
+      { company: 'NoIds', event: 'recruiter_inquiry', note: 'called' },
+    ];
+    expect((await call('POST', '/api/mail/log/import', { key: sender, body: { rows: old } })).body).toMatchObject({ added: 2, skipped: 0, problems: [] });
+    expect((await call('POST', '/api/mail/log/import', { key: sender, body: { rows: old } })).body).toMatchObject({ added: 0, skipped: 2 });
+    const k = (await call('GET', '/api/mail/log?q=kloudrac', { key: reader })).body[0];
+    expect(k).toMatchObject({ at: '2026-10-16T13:53:52.000Z', recipients: ['hgoel@kloudrac.example', 'k@kloudrac.example'], attachments: [{ name: 'Kloudrac.pdf', size: 46903 }], origin: 'import', extra: { follow_up: 'completed' } });
+    expect((await call('GET', '/api/mail/log?q=noids', { key: reader })).body[0].extra).toMatchObject({ time_unknown: true, note: 'called' });
+
+    // A key limited to Bob sees no Alice rows (only rows without an account).
+    expect((await call('GET', '/api/mail/log?company=logco', { key: bobOnly })).body.filter((r: any) => r.account === ALICE)).toHaveLength(0);
   });
 
   it('organizes: mark read and archive', async () => {

@@ -1,0 +1,200 @@
+import { createHash } from 'node:crypto';
+import { canUseAccount, requireScope } from './auth.mjs';
+import { HttpError } from './http.mjs';
+
+/**
+ * The one job-search log, kept on the server (table app_log in secrets.sqlite).
+ *
+ *   - mail.mjs writes a row for every mail it sends (send, reply, draft sent, scheduled
+ *     mail and follow-ups), so nobody has to log a send separately.
+ *   - Agents pass `log: { event, company, role, note, ... }` in the same send/reply/schedule
+ *     call. Replies and follow-ups take company and role from the thread when not given.
+ *   - Mail that arrives in a logged thread is written as `recruiter_reply` (index.mjs, watcher).
+ *   - Anything else (a mail sent from Gmail by hand, a call, a rejection) goes in with
+ *     POST /api/mail/log; older logs (the resume library's JSONL) with POST /api/mail/log/import.
+ */
+
+export const LOG_EVENTS_HINT = 'application | follow_up | reply | recruiter_reply | interview | rejection | offer | delivery_failure | note | mail';
+const NAMED = ['event', 'company', 'role', 'status'];
+const MAX_EXTRA_KEYS = 30;
+const MAX_VALUE = 4000;
+
+const str = (v) => (v === undefined || v === null || v === '' ? undefined : String(v).trim() || undefined);
+const isoOrNull = (v) => {
+  if (v === undefined || v === null || v === '') return undefined;
+  const d = typeof v === 'number' || /^\d{12,}$/.test(String(v)) ? new Date(Number(v)) : new Date(String(v));
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+};
+const emailsOf = (v) =>
+  (Array.isArray(v) ? v : String(v ?? '').split(','))
+    .map((x) => {
+      const s = String(x).trim();
+      const m = /<([^>]+)>/.exec(s);
+      return (m ? m[1] : s).trim().toLowerCase();
+    })
+    .filter((x) => x.includes('@'));
+
+/** The agent's `log` object: named fields plus anything else (kept in extra, size-limited). */
+export function cleanLogInput(input) {
+  if (input === undefined || input === null) return {};
+  if (typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'log: an object like { "event": "application", "company": "Acme", "role": "Backend Engineer" }');
+  const out = { extra: {} };
+  for (const k of NAMED) {
+    const v = str(input[k]);
+    if (v && v.length > 200) throw new HttpError(400, `log.${k}: at most 200 characters`);
+    if (v) out[k] = k === 'event' ? v.toLowerCase().replace(/[\s-]+/g, '_') : v;
+  }
+  const rest = Object.entries(input).filter(([k, v]) => !NAMED.includes(k) && v !== undefined && v !== null && v !== '');
+  if (rest.length > MAX_EXTRA_KEYS) throw new HttpError(400, `log: at most ${MAX_EXTRA_KEYS} extra fields`);
+  for (const [k, v] of rest) {
+    const s = typeof v === 'string' ? v : JSON.stringify(v);
+    if (s.length > MAX_VALUE) throw new HttpError(400, `log.${k}: at most ${MAX_VALUE} characters`);
+    out.extra[k] = v;
+  }
+  return out;
+}
+
+/** @param {{ secrets: ReturnType<typeof import('./secrets.mjs').createSecretStore> }} deps */
+export function createAppLog({ secrets }) {
+  const store = secrets.appLog;
+
+  return {
+    /**
+     * A mail the server just sent. Never throws: the mail is already out, and a log
+     * failure must not turn a sent mail into an error the agent retries.
+     */
+    recordSent({ principal, via, account, kind, sent, subject, recipients, attachments, log }) {
+      try {
+        const l = cleanLogInput(log);
+        const fromThread = store.threadInfo(sent.threadId) ?? {};
+        return store.add({
+          at: new Date().toISOString(),
+          event: l.event ?? (kind === 'reply' ? 'reply' : 'mail'),
+          status: l.status ?? 'sent',
+          company: l.company ?? fromThread.company,
+          role: l.role ?? fromThread.role,
+          account,
+          recipients: emailsOf(recipients),
+          subject,
+          messageId: sent.id,
+          threadId: sent.threadId,
+          attachments: attachments ?? [],
+          origin: 'server',
+          keyName: principal?.name,
+          via,
+          extra: l.extra,
+          dedupe: sent.id ? `${account}|${sent.id}|sent` : undefined,
+        });
+      } catch {
+        return undefined;
+      }
+    },
+
+    /** Mail that arrived in a thread we logged: a recruiter answered. */
+    recordReceived({ account, messageId, threadId, from, subject, receivedAt }) {
+      const t = store.threadInfo(threadId);
+      if (!t && !store.list({ threadId, limit: 1 }).length) return undefined;
+      return store.add({
+        at: isoOrNull(receivedAt) ?? new Date().toISOString(),
+        event: 'recruiter_reply',
+        status: 'received',
+        company: t?.company,
+        role: t?.role,
+        account,
+        recipients: emailsOf(from),
+        subject,
+        messageId,
+        threadId,
+        origin: 'server',
+        via: 'watcher',
+        dedupe: `${account}|${messageId}|received`,
+      });
+    },
+
+    /** Search the log (mail:read). A key limited to some accounts sees their rows and rows with no account. */
+    list(principal, filters = {}) {
+      requireScope(principal, 'mail:read');
+      return store.list({ ...filters, accounts: principal.accounts });
+    },
+
+    /** Add one event by hand (mail:draft): `{ event, at?, company?, role?, account?, to?, subject?, messageId?, threadId?, note?, ... }`. */
+    add(principal, via, input = {}) {
+      requireScope(principal, 'mail:draft');
+      const { at, account, to, subject, messageId, threadId, attachments, log, ...rest } = input;
+      const l = cleanLogInput({ ...rest, ...(log ?? {}) });
+      if (!l.event) throw new HttpError(400, `event is required (${LOG_EVENTS_HINT})`);
+      const email = str(account)?.toLowerCase();
+      if (email && !canUseAccount(principal, email)) throw new HttpError(403, `this API key may not use ${email}`);
+      const id = store.add({
+        at: isoOrNull(at) ?? new Date().toISOString(),
+        event: l.event,
+        status: l.status,
+        company: l.company,
+        role: l.role,
+        account: email,
+        recipients: emailsOf(to),
+        subject: str(subject),
+        messageId: str(messageId),
+        threadId: str(threadId),
+        attachments: Array.isArray(attachments) ? attachments.map((a) => (typeof a === 'string' ? { name: a } : a)) : [],
+        origin: 'manual',
+        keyName: principal.name,
+        via,
+        extra: l.extra,
+        dedupe: messageId && email ? `${email}|${messageId}|${l.event}` : undefined,
+      });
+      return { id: id ?? null, duplicate: id === undefined };
+    },
+
+    /**
+     * Bring in an older log (the resume library's Job_Application_Email_Log.jsonl rows, as objects).
+     * Safe to run again: a row already imported (same account + message + event, or the same row) is skipped.
+     */
+    importRows(principal, via, rows) {
+      requireScope(principal, 'mail:draft');
+      if (!Array.isArray(rows)) throw new HttpError(400, 'rows: an array of log objects');
+      if (rows.length > 2000) throw new HttpError(400, 'at most 2000 rows per call');
+      let added = 0;
+      let skipped = 0;
+      const problems = [];
+      rows.forEach((row, i) => {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return void problems.push(`row ${i}: not an object`);
+        const event = str(row.event)?.toLowerCase().replace(/[\s-]+/g, '_') ?? 'imported';
+        const account = str(row.account ?? row.from)?.toLowerCase();
+        const messageId = str(row.message_id ?? row.messageId ?? row.reply_message_id);
+        const at =
+          isoOrNull(row.sent_epoch_ms) ?? isoOrNull(row.sent_ist) ?? isoOrNull(row.received_ist) ?? isoOrNull(row.sent_at) ?? isoOrNull(row.at) ?? isoOrNull(row.date) ?? isoOrNull(row.created_at);
+        const attachments = Array.isArray(row.attachments)
+          ? row.attachments.map((a) => (typeof a === 'string' ? { name: a } : { name: a.name ?? a.filename, size: a.bytes ?? a.size, sha256: a.sha256 }))
+          : row.attachment_filename
+            ? [{ name: row.attachment_filename, size: row.attachment_size, sha256: row.attachment_sha256 }]
+            : [];
+        const used = new Set(['event', 'status', 'company', 'role', 'account', 'to', 'cc', 'bcc', 'subject', 'message_id', 'thread_id', 'attachments', 'sent_ist', 'sent_epoch_ms']);
+        const extra = Object.fromEntries(Object.entries(row).filter(([k, v]) => !used.has(k) && v !== undefined && v !== null && v !== ''));
+        if (!at) extra.time_unknown = true;
+        const dedupe = messageId && account ? `${account}|${messageId}|${event}` : `import|${createHash('sha256').update(JSON.stringify(row)).digest('hex').slice(0, 32)}`;
+        const id = store.add({
+          at: at ?? '1970-01-01T00:00:00.000Z',
+          event,
+          status: str(row.status),
+          company: str(row.company),
+          role: str(row.role),
+          account,
+          recipients: [...emailsOf(row.to), ...emailsOf(row.cc), ...emailsOf(row.bcc)],
+          subject: str(row.subject),
+          messageId,
+          threadId: str(row.thread_id ?? row.threadId),
+          attachments,
+          origin: 'import',
+          keyName: principal.name,
+          via,
+          extra,
+          dedupe,
+        });
+        if (id === undefined) skipped++;
+        else added++;
+      });
+      return { added, skipped, problems, total: store.count() };
+    },
+  };
+}

@@ -1,5 +1,7 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { cleanLogInput, createAppLog } from './applog.mjs';
+import { ATTACHMENT_ID, createAttachmentStore, sha256Hex } from './attachments.mjs';
 import { canUseAccount, requireScope } from './auth.mjs';
 import { HttpError } from './http.mjs';
 import { htmlToText } from './gmail/client.mjs';
@@ -93,6 +95,8 @@ const withRe = (subject) => (/^\s*re:/i.test(subject ?? '') ? subject : `Re: ${s
  * "have I mailed them?" check right after a send already knows.
  */
 export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
+  const uploads = createAttachmentStore(attachmentsDir);
+  const appLog = createAppLog({ secrets });
   const recordSent = (email, sent, subject, recipients) => contacts?.recordSent(email, { messageId: sent.id, threadId: sent.threadId, subject, recipients });
 
   /** Pick and check the account. With no `account` given, a key that can see exactly one connected account uses it. */
@@ -147,7 +151,10 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
     }
   }
 
-  /** Files an agent may attach: only from JOBHUNT_ATTACHMENTS_DIR, so a key cannot mail out arbitrary files. */
+  /**
+   * Files an agent may attach: only from JOBHUNT_ATTACHMENTS_DIR, so a key cannot mail out arbitrary files.
+   * Each item is an uploaded attachment id (`att_...`, attachments.mjs) or a file name inside that folder.
+   */
   function loadAttachments(list) {
     if (!list?.length) return [];
     if (!attachmentsDir) throw new HttpError(400, 'attachments are off: set JOBHUNT_ATTACHMENTS_DIR to the folder they may come from');
@@ -155,12 +162,16 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
     const root = realpathSync(attachmentsDir);
     return list.map((item) => {
       const rel = typeof item === 'string' ? item : item?.path;
-      if (typeof rel !== 'string' || !rel) throw new HttpError(400, 'each attachment is a file name (or { path }) inside the attachments folder');
+      if (typeof rel !== 'string' || !rel) throw new HttpError(400, 'each attachment is an attachment id (att_...), a file name (or { path }) inside the attachments folder');
       let full;
-      try {
-        full = realpathSync(path.resolve(root, rel));
-      } catch {
-        throw new HttpError(404, `attachment "${rel}" not found in the attachments folder`);
+      if (ATTACHMENT_ID.test(rel)) {
+        full = realpathSync(uploads.resolve(rel));
+      } else {
+        try {
+          full = realpathSync(path.resolve(root, rel));
+        } catch {
+          throw new HttpError(404, `attachment "${rel}" not found in the attachments folder`);
+        }
       }
       if (full !== root && !full.startsWith(root + path.sep)) throw new HttpError(403, `attachment "${rel}" is outside the attachments folder`);
       const stat = statSync(full);
@@ -168,7 +179,10 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
       total += stat.size;
       if (total > MAX_ATTACHMENT_BYTES) throw new HttpError(413, `attachments larger than ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB together`);
       const filename = (typeof item === 'object' && item.filename) || path.basename(full);
-      return { filename, contentType: CONTENT_TYPES[path.extname(full).toLowerCase()] ?? 'application/octet-stream', data: readFileSync(full) };
+      const data = readFileSync(full);
+      // `info` is what the job-search log records about the file (buildMime ignores it).
+      const info = { ...(ATTACHMENT_ID.test(rel) ? { id: rel } : {}), name: filename, size: data.length, sha256: sha256Hex(data) };
+      return { filename, contentType: CONTENT_TYPES[path.extname(full).toLowerCase()] ?? 'application/octet-stream', data, info };
     });
   }
 
@@ -216,6 +230,48 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
   return {
     resolveAccount,
 
+    /** Throws (400/404) when an attachment in `list` cannot be sent, so a scheduled mail fails when it is made, not when it is due. */
+    checkAttachments(list) {
+      loadAttachments(list);
+    },
+
+    /**
+     * Store an uploaded file (a resume) under its content id. The same file again writes
+     * nothing and returns the stored copy with `existed: true`, so clients never check first.
+     */
+    uploadAttachment(principal, via, { name, data, details }) {
+      requireScope(principal, 'mail:draft');
+      try {
+        const r = uploads.put(name, data, { details, by: principal.name });
+        secrets.audit.add({ keyId: principal.keyId, keyName: principal.name, via, account: null, action: 'attachment_upload', target: r.id, ok: true, detail: `${r.name}${r.existed ? ' (already there)' : ''}` });
+        return r;
+      } catch (err) {
+        secrets.audit.add({ keyId: principal.keyId, keyName: principal.name, via, account: null, action: 'attachment_upload', target: null, ok: false, error: err.message });
+        throw err;
+      }
+    },
+
+    /** Uploaded attachments, newest first, with details and how often each was sent (from the log). */
+    listAttachments(principal) {
+      requireScope(principal, 'mail:read');
+      const usage = secrets.appLog.attachmentUsage({ accounts: principal.accounts }); // only rows of accounts this key may use
+      return uploads.list().map((a) => ({ ...a, usage: usage.get(a.id) ?? usage.get(a.name) ?? { timesSent: 0 } }));
+    },
+
+    /** The job-search log (applog.mjs). */
+    logList: (principal, filters) => appLog.list(principal, filters),
+    logAdd: (principal, via, input) => appLog.add(principal, via, input),
+    logImport: (principal, via, rows) => appLog.importRows(principal, via, rows),
+    /** For the watcher: new mail in a thread the log knows is logged as recruiter_reply (one Gmail call per such mail only). */
+    async logIncoming(email, added) {
+      for (const m of added ?? []) {
+        if (m.labelIds?.includes('SENT') || m.labelIds?.includes('DRAFT')) continue;
+        if (!m.threadId || !secrets.appLog.list({ threadId: m.threadId, limit: 1 }).length) continue;
+        const meta = await gmail.getParties(email, m.id);
+        appLog.recordReceived({ account: email, messageId: m.id, threadId: m.threadId, from: meta.from, subject: meta.subject, receivedAt: meta.internalDate });
+      }
+    },
+
     /** Accounts this key may use, with their status (never tokens). */
     accounts(principal) {
       return secrets.accounts
@@ -249,9 +305,12 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
       act(p, via, { action: 'send', scope: 'mail:send', account: m.account, target: (r) => r.messageId, detail: { subject: m.subject, to: m.to } }, async (email) => {
         const r = recipientsOf(m);
         checkSend(p, email, r.emails);
-        const raw = toBase64Url(buildMime({ from: await fromOf(email), to: r.to, cc: r.cc, bcc: r.bcc, subject: m.subject, ...mailBody(m), attachments: loadAttachments(m.attachments) }));
+        cleanLogInput(m.log); // a bad `log` is a 400 before anything is sent
+        const files = loadAttachments(m.attachments);
+        const raw = toBase64Url(buildMime({ from: await fromOf(email), to: r.to, cc: r.cc, bcc: r.bcc, subject: m.subject, ...mailBody(m), attachments: files }));
         const sent = await gmail.send(email, raw, m.threadId);
         recordSent(email, sent, m.subject, r.emails);
+        appLog.recordSent({ principal: p, via, account: email, kind: 'send', sent, subject: m.subject, recipients: r.emails, attachments: files.map((f) => f.info), log: m.log });
         await labelSent(p, email, sent.id);
         return { messageId: sent.id, threadId: sent.threadId };
       }),
@@ -260,7 +319,7 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
      * Reply in the same thread. `send: false` (the default) leaves a draft for a human to check.
      * The original is quoted under the reply like Gmail does (`quote: false` to leave it out).
      */
-    reply: (p, via, { account, messageId, text, html, replyAll, cc, send = false, attachments, quote = true, exact = false }) =>
+    reply: (p, via, { account, messageId, text, html, replyAll, cc, send = false, attachments, quote = true, exact = false, log }) =>
       act(
         p,
         via,
@@ -270,12 +329,15 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
           const from = await fromOf(email);
           // Our own earlier mail sent with a bare address: name it in the "wrote:" line, as Gmail would have.
           const quoted = String(parts.orig.from ?? '').trim().toLowerCase() === email ? { ...parts.orig, from } : parts.orig;
-          const mime = { from, to: parts.to, cc: parts.cc, subject: parts.subject, ...replyBody({ text, html, exact, quote }, quoted), inReplyTo: parts.inReplyTo, references: parts.references, attachments: loadAttachments(attachments) };
+          cleanLogInput(log);
+          const files = loadAttachments(attachments);
+          const mime = { from, to: parts.to, cc: parts.cc, subject: parts.subject, ...replyBody({ text, html, exact, quote }, quoted), inReplyTo: parts.inReplyTo, references: parts.references, attachments: files };
           if (send) {
             const rcpt = [...parts.to, ...parts.cc].map(addressEmail);
             checkSend(p, email, rcpt);
             const sent = await gmail.send(email, toBase64Url(buildMime(mime)), parts.threadId);
             recordSent(email, sent, parts.subject, rcpt);
+            appLog.recordSent({ principal: p, via, account: email, kind: 'reply', sent, subject: parts.subject, recipients: rcpt, attachments: files.map((f) => f.info), log });
             await labelSent(p, email, sent.id);
             return { sent: true, messageId: sent.id, threadId: sent.threadId, to: parts.to, cc: parts.cc, subject: parts.subject };
           }
@@ -284,13 +346,14 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
         },
       ),
 
-    sendDraft: (p, via, { account, draftId }) =>
+    sendDraft: (p, via, { account, draftId, log }) =>
       act(p, via, { action: 'send_draft', scope: 'mail:send', account, target: (r) => r.messageId, detail: { draftId } }, async (email) => {
         const draft = await gmail.getDraft(email, draftId);
         const r = recipientsOf({ to: draft.message.to, cc: draft.message.cc });
         checkSend(p, email, r.emails);
         const sent = await gmail.sendDraft(email, draftId);
         recordSent(email, sent, draft.message.subject, r.emails); // draft Bcc is not read here; rare, and a later live check finds it
+        appLog.recordSent({ principal: p, via, account: email, kind: 'send', sent, subject: draft.message.subject, recipients: r.emails, attachments: (draft.message.attachments ?? []).map((a) => ({ name: a.filename, size: a.size })), log });
         await labelSent(p, email, sent.id);
         return { messageId: sent.id, threadId: sent.threadId };
       }),

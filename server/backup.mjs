@@ -20,6 +20,9 @@ import { openBytes, sealBytes } from './crypto.mjs';
  * manager), never next to the backups.
  *
  * Restore: `npm run backup -- decrypt <file.sqlite.enc> <out.sqlite>`.
+ *
+ * With `offsite` (offsite.mjs, JOBHUNT_S3_*), every run also copies the new backups and all
+ * data files (attachments, samples, manual), encrypted, to S3-compatible storage (Cloudflare R2).
  */
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -43,7 +46,7 @@ export function decryptBackup(key, file, out) {
  *   log?: (line: string) => void,
  * }} deps
  */
-export function createBackups({ sources, dir, key, secrets, onRun, now = () => new Date(), log = () => {} }) {
+export function createBackups({ sources, dir, key, secrets, onRun, offsite, now = () => new Date(), log = () => {} }) {
   let timer;
   let running = false;
   let lastRun = null;
@@ -103,6 +106,17 @@ export function createBackups({ sources, dir, key, secrets, onRun, now = () => n
       for (const s of sources) result.files.push(path.basename(backupOne(s, stamp)));
       prune(Math.max(secrets.settings.get().backupKeep, 1));
       log(`backup: wrote ${result.files.join(', ')}`);
+      if (offsite) {
+        // The local backup is done; an offsite failure still fails the run, so the backup alert fires.
+        try {
+          result.offsite = await offsite.sync(result.files);
+        } catch (err) {
+          result.ok = false;
+          result.offsite = { error: err.message };
+          result.error = `offsite upload failed: ${err.message}`;
+          log(`backup: ${result.error}`);
+        }
+      }
     } catch (err) {
       result.ok = false;
       result.error = err.message;
@@ -128,7 +142,7 @@ export function createBackups({ sources, dir, key, secrets, onRun, now = () => n
     list,
     runNow,
     maybeRun,
-    status: () => ({ dir, enabled: secrets.settings.get().backupKeep > 0, running, lastRun, files: list() }),
+    status: () => ({ dir, enabled: secrets.settings.get().backupKeep > 0, offsite: offsite ? offsite.prefix : null, running, lastRun, files: list() }),
     start() {
       if (timer) return;
       // First check a minute after start (not during boot), then hourly.

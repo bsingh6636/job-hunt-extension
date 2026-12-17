@@ -1,6 +1,6 @@
 # Plan: run the server on the temp box, for one user
 
-Started 2026-12-11 by Claude Opus 5.5 (Claude Code, session `10c3ae07-8509-4ccc-a8c6-8e9a40b32aaf`), requested by Ayush. Status: **code and infra files ready 2026-12-11, not deployed yet.**
+Started 2026-12-11 by Claude Opus 5.5 (Claude Code, session `10c3ae07-8509-4ccc-a8c6-8e9a40b32aaf`), requested by Ayush. Status: **deployed 2026-12-15** at `190e244` (see `../infra/readme/LIVE_SERVER_STATE.md`). Clients switched 2026-12-17. Google redirect URI (runbook step 3) still to add.
 
 ## Goal
 
@@ -49,11 +49,16 @@ Optional extra layer: Cloudflare Access (allow only your email) on the paths `/a
 
 ## Still open
 
-- Not tested in Chrome against the https server (extension `host_permissions` only list 127.0.0.1/localhost; side-panel fetches rely on CORS, which the server allows for the configured origin).
+- Google Cloud Console redirect URI `https://jobhunt.brijeshhq.com/auth/google/callback` not added yet (runbook step 3). The 3 accounts already connected keep working (tokens came with `secrets.sqlite`); connecting or reconnecting an account fails until it is added.
+- Box has no Infisical: `env/jobhunt.env` was written by hand from the laptop's `~/.config/jobhunt` (2026-12-15), not pulled from Infisical `/jobhunt`. `deploy.sh jobhunt` must not overwrite it.
+- Extension against the https server: `host_permissions` now include `https://jobhunt.brijeshhq.com/*` and the default server URL is the box (2026-12-17); CORS preflight from the installed extension id returns that origin. Still to do in Chrome: reload the extension, Settings > Storage URL + key, Test connection, one LinkedIn capture.
+- The Claude Code and Codex keys have mail scopes only (`/health` says `no-jobs-scope`). Give an agent a `jobs:read` key if it should read job data.
+- Scheduled mail, follow-ups and alerts not yet seen working from the box (last mail use 2026-12-11, on the laptop).
 - The other apps on the box share its Docker network and run as root. Keys protect the data if one of them is taken over; a takeover of the host itself would not be stopped.
 
 ## Changelog
 
 | Date | Change |
 | --- | --- |
+| 2026-12-17 | Extension: `SERVER_HOSTS` + default `serverUrl` set to `https://jobhunt.brijeshhq.com` (local hosts kept), rebuilt. Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) `jobhunt-mail` now use `https://jobhunt.brijeshhq.com/mcp`, same keys. "Still open" rewritten after the deploy. Claude Opus 5.5 (Claude Code) |
 | 2026-12-11 | Plan written from the security review; fixes 1-8 and 10 built, infra files drafted in `../infra/temp-box` (compose service, Caddy block, `deploy.sh` pull of `/jobhunt`, README). Not deployed. |

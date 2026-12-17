@@ -175,7 +175,9 @@ The secrets folder is `~/.config/jobhunt` (Windows: `%LOCALAPPDATA%\jobhunt`). O
 | `JOBHUNT_MASTER_KEY_FILE` | unset | File holding the key, kept outside the secrets folder. A systemd credential named `jobhunt-master-key` works the same way |
 | `JOBHUNT_BACKUP_DIR` | `<secrets folder>/backups` | Where encrypted backups go |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | `google-client.json` | |
-| `JOBHUNT_ATTACHMENTS_DIR` | unset (attachments off) | The only folder agents may attach files from, for example your CV folder |
+| `JOBHUNT_ATTACHMENTS_DIR` | unset (attachments off) | The only folder agents may attach files from, for example your CV folder. Uploads (`npm run attach`) are stored under its `by-id/` folder |
+| `JOBHUNT_S3_ENDPOINT`, `JOBHUNT_S3_BUCKET`, `JOBHUNT_S3_ACCESS_KEY_ID`, `JOBHUNT_S3_SECRET_ACCESS_KEY` | unset (no offsite copy) | Offsite backup to S3-compatible storage (Cloudflare R2), see Offsite backup below. All four or none |
+| `JOBHUNT_S3_REGION`, `JOBHUNT_S3_PREFIX`, `JOBHUNT_S3_KEEP` | `auto`, `jobhunt/`, `30` | Region (R2: auto), key prefix in the bucket, daily database backups kept remotely per database |
 | `JOBHUNT_EXTENSION_ORIGINS` | `chrome-extension://*` | Browser origins allowed to call the server besides its own pages |
 | `JOBHUNT_ALLOWED_HOSTS` | `127.0.0.1:<PORT>`, `localhost:<PORT>`, `[::1]:<PORT>` | Extra Host header values to accept |
 
@@ -194,3 +196,27 @@ The secrets folder is `~/.config/jobhunt` (Windows: `%LOCALAPPDATA%\jobhunt`). O
 | **Find my chat id** finds nothing | Open the bot in Telegram, press **Start** or send any message, then press it again. |
 | Test alert says `chat not found` | You have not pressed Start in the bot yet, or the chat id is from another bot. |
 | `npm run backup -- decrypt` says "wrong master key" | The backup was made with a different `master.key`. Use the key from when the backup was made. |
+
+## Offsite backup (Cloudflare R2, free)
+
+The daily encrypted backup (section 7) stays on the same disk as the data. With `JOBHUNT_S3_*` set, each daily run also copies to S3-compatible storage (`server/offsite.mjs`):
+
+- `jobhunt/db/<name>-<stamp>.sqlite.enc`: both databases, as encrypted locally; the newest `JOBHUNT_S3_KEEP` (30) per database stay.
+- `jobhunt/files/{attachments,samples,manual}/<path>.enc`: every data file, each encrypted with the backup key (AES-256-GCM, from the master key) before upload; a file is uploaded again only when it changed. Files deleted locally stay in the bucket.
+
+A failed upload fails the backup run, so the backup alert (Telegram) fires.
+
+Cloudflare R2 (10 GB storage, 1 million writes a month free, no egress fees; a payment card is needed to enable R2):
+
+1. Cloudflare dashboard > R2 > Create bucket, e.g. `jobhunt-backup` (location: automatic). Leave public access off.
+2. R2 > Manage R2 API tokens > Create API token: permission **Object Read & Write**, only that bucket. Copy the Access Key ID, Secret Access Key and the S3 endpoint `https://<account id>.r2.cloudflarestorage.com`.
+3. Put them in the server's env (temp box: `/opt/apps/env/jobhunt.env`, mode 600):
+   ```
+   JOBHUNT_S3_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+   JOBHUNT_S3_BUCKET=jobhunt-backup
+   JOBHUNT_S3_ACCESS_KEY_ID=...
+   JOBHUNT_S3_SECRET_ACCESS_KEY=...
+   ```
+4. Restart the server, then run one now: `npm run backup -- offsite` (box: `docker compose exec jobhunt npm run backup -- offsite`).
+
+Restore: `npm run backup -- offsite-list` shows the keys; `npm run backup -- offsite-get <key> <out>` downloads one and decrypts it (a database comes out as a plain `.sqlite`). Both need the same master key: keep a copy of it in a password manager, never in the bucket.

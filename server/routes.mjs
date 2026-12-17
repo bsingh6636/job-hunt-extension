@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { SCOPE_HELP, hasScope, requireScope } from './auth.mjs';
 import { randomToken } from './crypto.mjs';
-import { HttpError, readJson, redirect, send, sendText } from './http.mjs';
+import { MAX_UPLOAD_BYTES } from './attachments.mjs';
+import { HttpError, readBody, readJson, redirect, send, sendText } from './http.mjs';
 import { CHANNELS } from './notify.mjs';
 import { DiscordError } from './discord.mjs';
 import { TelegramError } from './telegram.mjs';
@@ -41,6 +42,9 @@ import { TelegramError } from './telegram.mjs';
  *     GET  /api/mail/threads/:id?account
  *     GET  /api/mail/labels?account
  *     POST /api/mail/send            {account,to,cc,bcc,subject,text,html,attachments}
+ *     POST /api/mail/attachments?name=Resume.pdf&details={json}   raw file body -> {id: att_..., name, size, existed, ...}; GET lists them
+ *     GET  /api/mail/log?q&company&to&event&threadId&attachment&after&before&account&limit   the job-search log
+ *     POST /api/mail/log {event,company,role,at,...}   POST /api/mail/log/import {rows:[...]}
  *     POST /api/mail/drafts          same body, creates a draft
  *     POST /api/mail/drafts/:id/send {account}
  *     POST /api/mail/messages/:id/reply {account,text,html,replyAll,cc,send}
@@ -382,10 +386,29 @@ export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contac
     const via = viaOf(p);
     const q = url.searchParams;
     const account = q.get('account') || undefined;
-    const body = method === 'POST' ? ((await readJson(req, { limit: BODY_LIMIT })) ?? {}) : {};
     const [, , section, id, action] = parts; // ['api','mail', section, id?, action?]
+    if (section === 'attachments' && !id) {
+      if (method === 'GET') return send(res, 200, mail.listAttachments(p));
+      if (method === 'POST') {
+        // Raw file bytes as the body, ?name=Resume.pdf&details={json}. Same name + bytes again: stored copy returned, no file written.
+        requireScope(p, 'mail:draft'); // before reading 20 MB from a key that may not upload
+        const data = await readBody(req, { limit: MAX_UPLOAD_BYTES + 1 });
+        const r = mail.uploadAttachment(p, via, { name: q.get('name') ?? '', data, details: q.get('details') ?? undefined });
+        return send(res, r.existed ? 200 : 201, r);
+      }
+    }
+    const body = method === 'POST' ? ((await readJson(req, { limit: BODY_LIMIT })) ?? {}) : {};
 
     if (section === 'accounts' && method === 'GET') return send(res, 200, mail.accounts(p));
+    if (section === 'log' && method === 'GET' && !id) {
+      const f = Object.fromEntries(['q', 'company', 'to', 'event', 'threadId', 'attachment', 'after', 'before', 'account'].map((k) => [k, q.get(k) || undefined]));
+      return send(res, 200, mail.logList(p, { ...f, limit: num(q.get('limit')) }));
+    }
+    if (section === 'log' && method === 'POST' && !id) return send(res, 201, mail.logAdd(p, via, body));
+    if (section === 'log' && method === 'POST' && id === 'import') {
+      const rows = Array.isArray(body) ? body : body.rows;
+      return send(res, 200, mail.logImport(p, via, rows));
+    }
     if (section === 'labels' && method === 'GET') return send(res, 200, await mail.listLabels(p, via, { account }));
     if (section === 'messages' && method === 'GET' && !id) {
       return send(res, 200, await mail.search(p, via, { account, query: q.get('q') ?? undefined, maxResults: num(q.get('max')), pageToken: q.get('pageToken') ?? undefined, labelIds: q.getAll('labelIds'), includeSpamTrash: bool(q.get('includeSpamTrash')) }));

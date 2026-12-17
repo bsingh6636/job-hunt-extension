@@ -2,6 +2,7 @@ import { canUseAccount, requireScope } from './auth.mjs';
 import { randomToken } from './crypto.mjs';
 import { humanizeHtml, humanizeText } from './gmail/humanize.mjs';
 import { addressEmail, assertHeaderSafe, parseAddressList } from './gmail/mime.mjs';
+import { cleanLogInput } from './applog.mjs';
 import { HttpError } from './http.mjs';
 import { checkRecipients } from './mail.mjs';
 import { gmailLink } from './watch.mjs';
@@ -235,7 +236,9 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
 
   function cleanAttachments(list) {
     if (list === undefined || list === null) return [];
-    if (!Array.isArray(list) || list.some((a) => typeof a !== 'string' || !a)) throw new HttpError(400, 'attachments: file names inside the attachments folder');
+    if (!Array.isArray(list) || list.some((a) => typeof a !== 'string' || !a)) throw new HttpError(400, 'attachments: attachment ids (att_...) or file names inside the attachments folder');
+    // Fail now (attachments off, unknown id, missing file), not days later when the mail is due.
+    if (list.length) mail.checkAttachments?.(list);
     return list;
   }
 
@@ -284,7 +287,8 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
       cc: ctx.cc,
       recipients: ctx.recipients,
       subject: withRe(ctx.subject),
-      sealedBody: seal({ text: f.text, html: f.html }),
+      // Follow-ups are logged as follow_up; company and role come with them (or from the thread).
+      sealedBody: seal({ text: f.text, html: f.html, log: { ...(ctx.log ?? {}), event: 'follow_up' } }),
       attachments: f.attachments,
       afterDays: f.afterDays,
       stopIf: ctx.stopIf,
@@ -400,7 +404,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
     try {
       const body = openBody(row);
       // Already cleaned when scheduled: send as stored (mail.mjs still adds the HTML part and the quote).
-      const common = { account: row.account, text: body.text || undefined, html: body.html || undefined, exact: true, attachments: row.attachments.length ? row.attachments : undefined };
+      const common = { account: row.account, text: body.text || undefined, html: body.html || undefined, exact: true, attachments: row.attachments.length ? row.attachments : undefined, log: body.log };
       if (row.kind === 'send') {
         result = await mail.send(p, VIA, { ...common, to: row.to, cc: row.cc, bcc: row.bcc, subject: row.subject });
       } else if (row.kind === 'reply') {
@@ -483,6 +487,8 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
         const { text, html } = human(cleanText(input.text, 'text'), cleanText(input.html, 'html'), Boolean(input.exact));
         if (!text.trim() && !html.trim()) throw new HttpError(400, 'text or html is required');
         const attachments = cleanAttachments(input.attachments);
+        cleanLogInput(input.log); // 400 now, not when the mail is due
+        const log = input.log ?? undefined;
         const rules = p.recipientRules ?? { allow: [], block: [] };
         let first;
         if (input.replyToMessageId) {
@@ -512,7 +518,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
           if (dup) throw new HttpError(409, `already scheduled to the same people with the same subject: ${dup} (pass allowDuplicate: true to schedule it again)`);
         }
         const sequenceId = `seq_${randomToken(9)}`;
-        const ctx = { sequenceId, keyId: p.keyId, keyName: p.name, via, account, to: first.to, cc: first.cc, recipients: first.recipients, subject: first.subject, stopIf };
+        const ctx = { sequenceId, keyId: p.keyId, keyName: p.name, via, account, to: first.to, cc: first.cc, recipients: first.recipients, subject: first.subject, stopIf, log: log && { company: log.company, role: log.role } };
         const step0 = {
           id: `sm_${randomToken(9)}`,
           sequenceId,
@@ -527,7 +533,7 @@ export function createScheduler({ secrets, gmail, mail, sealer, notify = async (
           bcc: first.bcc,
           recipients: first.recipients,
           subject: first.subject,
-          sealedBody: seal({ text, html, replyAll: first.replyAll }),
+          sealedBody: seal({ text, html, replyAll: first.replyAll, log }),
           attachments,
           replyToMessageId: first.replyToMessageId,
           threadId: first.threadId,

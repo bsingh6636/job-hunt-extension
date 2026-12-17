@@ -4,6 +4,7 @@ import { createAlerts } from './alerts.mjs';
 import { createApp } from './app.mjs';
 import { createAuth } from './auth.mjs';
 import { createBackups } from './backup.mjs';
+import { offsiteFor } from './offsite.mjs';
 import { createContactIndex } from './contacted.mjs';
 import { deploymentProblems, loadConfig, looksSynced } from './config.mjs';
 import { createSealer, deriveKey, loadMasterKey } from './crypto.mjs';
@@ -71,6 +72,7 @@ const scheduler = createScheduler({ secrets, gmail, mail, sealer, notify: notifi
 const watcher = createWatcher({ secrets, gmail, log, onRun: (r) => alerts.watchRun(r), onNewMail: async (email, added) => {
     // Index first (it never throws per message), then let the scheduler stop follow-ups.
     await contacts.onNewMail(email, added).catch((err) => log(`contacted: ${email}: ${err.message}`));
+    await mail.logIncoming(email, added).catch((err) => log(`log: ${email}: ${err.message}`));
     await scheduler.onNewMail(email, added);
   },
 });
@@ -83,6 +85,7 @@ const backups = createBackups({
   key: deriveKey(masterKey, 'backup'),
   secrets,
   onRun: (r) => alerts.backupRun(r),
+  offsite: offsiteFor(config, deriveKey(masterKey, 'backup'), { log }), // JOBHUNT_S3_* set: copy everything to R2/S3 after each backup
   log,
 });
 const auth = createAuth({ secrets, config });
