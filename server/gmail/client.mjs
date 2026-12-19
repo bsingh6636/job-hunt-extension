@@ -164,6 +164,18 @@ export function createGmailClient({ oauth, fetch: fetchImpl = fetch, maxBodyChar
     getMessage: getFull,
 
     /**
+     * The bytes of one attachment (Gmail sends them base64url in `data`).
+     * Gmail may hand out a different attachmentId for the same file on each
+     * read; any of them works here. Returns { size, data: Buffer }.
+     */
+    async getAttachment(email, messageId, attachmentId) {
+      const r = await call(email, 'GET', `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`);
+      if (typeof r?.data !== 'string') throw new HttpError(502, 'Gmail returned no attachment data');
+      const data = Buffer.from(r.data, 'base64url');
+      return { size: data.length, data };
+    },
+
+    /**
      * The name Gmail itself puts in From ("Brijesh Kushwaha"), so mail sent
      * through the API does not go out as a bare address (and the next reply's
      * "wrote:" line does not read "<you@gmail.com> wrote:"). The send-as

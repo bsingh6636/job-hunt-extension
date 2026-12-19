@@ -3,6 +3,7 @@ import path from 'node:path';
 import { cleanSendLog, createAppLog } from './applog.mjs';
 import { ATTACHMENT_ID, createAttachmentStore, sha256Hex } from './attachments.mjs';
 import { canUseAccount, requireScope } from './auth.mjs';
+import { MAX_DOWNLOAD_BYTES, saveDownload } from './downloads.mjs';
 import { HttpError } from './http.mjs';
 import { htmlToText } from './gmail/client.mjs';
 import { humanizeHtml, humanizeText, quoteHtml, quoteText, textToHtml } from './gmail/humanize.mjs';
@@ -94,7 +95,25 @@ const withRe = (subject) => (/^\s*re:/i.test(subject ?? '') ? subject : `Re: ${s
  * `contacts` (contacted.mjs) learns every successful send at once, so a
  * "have I mailed them?" check right after a send already knows.
  */
-export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
+/**
+ * One attachment of a message, by file name (exact, then ignoring case) or by attachmentId.
+ * A name that is missing or matches several throws; an attachmentId that is not in the
+ * list returns undefined, because Gmail can hand out a new id for the same file on each read.
+ */
+export function pickAttachment(list, { attachmentId, filename }, messageId) {
+  const names = list.map((a) => `"${a.filename}"`).join(', ') || 'no attachments';
+  if (filename) {
+    let hits = list.filter((a) => a.filename === filename);
+    if (!hits.length) hits = list.filter((a) => a.filename.toLowerCase() === String(filename).toLowerCase());
+    if (hits.length > 1) throw new HttpError(409, `message ${messageId} has ${hits.length} attachments named "${filename}": pass attachmentId instead`);
+    if (!hits.length) throw new HttpError(404, `message ${messageId} has no attachment named "${filename}"; it has ${names}`);
+    return hits[0];
+  }
+  return list.find((a) => a.attachmentId === attachmentId);
+}
+
+/** @param {{ secrets: any, gmail: any, attachmentsDir?: string, contacts?: any, downloadsDir?: string }} deps */
+export function createMail({ secrets, gmail, attachmentsDir, contacts, downloadsDir }) {
   const uploads = createAttachmentStore(attachmentsDir);
   const appLog = createAppLog({ secrets });
   const recordSent = (email, sent, subject, recipients) => contacts?.recordSent(email, { messageId: sent.id, threadId: sent.threadId, subject, recipients });
@@ -113,15 +132,15 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
     return email;
   }
 
-  /** Run one action: scope check, account check, audit row whatever happens. */
-  async function act(principal, via, { action, scope, account, target, detail }, fn) {
+  /** Run one action: scope check, account check, audit row whatever happens. `resultDetail(result)` adds to the success row's detail. */
+  async function act(principal, via, { action, scope, account, target, detail, resultDetail }, fn) {
     let email = account;
     try {
       requireScope(principal, scope);
       email = resolveAccount(principal, account);
       const result = await fn(email);
       secrets.accounts.touch(email);
-      secrets.audit.add({ keyId: principal.keyId, keyName: principal.name, via, account: email, action, target: target?.(result) ?? null, ok: true, detail });
+      secrets.audit.add({ keyId: principal.keyId, keyName: principal.name, via, account: email, action, target: target?.(result) ?? null, ok: true, detail: resultDetail ? { ...detail, ...resultDetail(result) } : detail });
       return result;
     } catch (err) {
       secrets.audit.add({ keyId: principal.keyId, keyName: principal.name, via, account: email ?? null, action, target: null, ok: false, error: err.message, detail });
@@ -184,6 +203,38 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
       const info = { ...(ATTACHMENT_ID.test(rel) ? { id: rel } : {}), name: filename, size: data.length, sha256: sha256Hex(data) };
       return { filename, contentType: CONTENT_TYPES[path.extname(full).toLowerCase()] ?? 'application/octet-stream', data, info };
     });
+  }
+
+  /**
+   * The bytes of one attachment of `messageId`, picked by `filename` or `attachmentId`
+   * (see pickAttachment), refused above MAX_DOWNLOAD_BYTES before and after fetching.
+   * Returns { filename, mimeType, size, sha256, data }; the name and type are the sender's.
+   */
+  async function fetchAttachment(email, { messageId, attachmentId, filename }) {
+    if (typeof messageId !== 'string' || !messageId) throw new HttpError(400, 'messageId is required');
+    if (!attachmentId && !filename) throw new HttpError(400, 'pass attachmentId or filename (read_message lists both)');
+    const { attachments: list = [] } = await gmail.getMessage(email, messageId);
+    let entry = pickAttachment(list, { attachmentId, filename }, messageId);
+    const tooBig = (size) => new HttpError(413, `attachment is ${(size / 1024 / 1024).toFixed(1)} MB; the limit is ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB`);
+    if (entry && entry.size > MAX_DOWNLOAD_BYTES) throw tooBig(entry.size);
+    if (entry && !entry.attachmentId) throw new HttpError(400, `"${entry.filename}" has no attachmentId in Gmail, so it cannot be downloaded`);
+    const unknown = () =>
+      new HttpError(404, `attachmentId not found in message ${messageId} (Gmail can change these ids between reads): pass filename, or an attachmentId from a fresh read_message when two files share a name; it has ${list.map((a) => `"${a.filename}"`).join(', ') || 'no attachments'}`);
+    let got;
+    try {
+      got = await gmail.getAttachment(email, messageId, entry?.attachmentId ?? attachmentId);
+    } catch (err) {
+      if (!entry && (err.status === 400 || err.status === 404)) throw unknown();
+      throw err;
+    }
+    if (got.data.length > MAX_DOWNLOAD_BYTES) throw tooBig(got.data.length);
+    if (!entry) {
+      // A valid id that is not in this read's list: the same file under its new id has the same size.
+      const same = list.filter((a) => a.size === got.data.length);
+      if (same.length !== 1) throw unknown();
+      entry = same[0];
+    }
+    return { filename: entry.filename, mimeType: entry.mimeType || 'application/octet-stream', size: got.data.length, sha256: sha256Hex(got.data), data: got.data };
   }
 
   /** From as Gmail writes it: "Name <you@gmail.com>", or the bare address when no name is known (gmail.senderName). */
@@ -290,6 +341,26 @@ export function createMail({ secrets, gmail, attachmentsDir, contacts }) {
 
     getMessage: (p, via, { account, id }) =>
       act(p, via, { action: 'read', scope: 'mail:read', account, target: () => id }, (email) => gmail.getMessage(email, id)),
+
+    /**
+     * Save one attachment into the downloads folder (downloads.mjs: clean name, never overwrite).
+     * Returns { path, filename, mimeType, size, sha256 }, never the content.
+     * @param {any} p
+     * @param {string} via
+     * @param {{ account?: string, messageId: string, attachmentId?: string, filename?: string }} input
+     */
+    downloadAttachment: (p, via, { account, messageId, attachmentId, filename }) =>
+      act(
+        p,
+        via,
+        { action: 'attachment_download', scope: 'mail:read', account, target: () => messageId, detail: { messageId, filename }, resultDetail: (r) => ({ saved: r.filename, size: r.size, sha256: r.sha256 }) },
+        async (email) => {
+          if (!downloadsDir) throw new HttpError(400, 'downloads are off on this server (no downloads folder set)');
+          const a = await fetchAttachment(email, { messageId, attachmentId, filename });
+          const saved = saveDownload(downloadsDir, a.filename, a.data);
+          return { path: saved.path, filename: saved.filename, mimeType: a.mimeType, size: saved.size, sha256: saved.sha256 };
+        },
+      ),
 
     getThread: (p, via, { account, id }) =>
       act(p, via, { action: 'read_thread', scope: 'mail:read', account, target: () => id }, (email) => gmail.getThread(email, id)),

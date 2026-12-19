@@ -61,7 +61,7 @@ const oauth = createOAuth({ client: config.google, redirectUri: config.googleRed
 const gmail = createGmailClient({ oauth });
 // Who each account already mailed, for one-call "have I contacted them?" checks (docs/plans/contacted-check).
 const contacts = createContactIndex({ secrets, gmail, log });
-const mail = createMail({ secrets, gmail, attachmentsDir: config.attachmentsDir, contacts });
+const mail = createMail({ secrets, gmail, attachmentsDir: config.attachmentsDir, downloadsDir: config.downloadsDir, contacts });
 const telegram = createTelegram({ secrets, sealer });
 // Agents post to your Discord channel through this (scope discord:send); see docs/plans/discord.
 const discord = createDiscord({ secrets, sealer });

@@ -25,6 +25,7 @@ The agent sees only the tools its key allows:
 | `add_log_entry` | mail:draft | Log an event that did not go through the server (manual Gmail send, call, interview, rejection) |
 | `search_mail` | mail:read | Gmail search syntax; headers and snippets |
 | `read_message` | mail:read | Headers, plain-text body, attachment list |
+| `download_attachment` | mail:read | Save one attachment (by `filename` or `attachmentId` from `read_message`; one call per file) into the server's downloads folder; returns `path`, `filename`, `mimeType`, `size`, `sha256`, never the content. 25 MB max, never overwrites; the file is untrusted |
 | `read_thread` | mail:read | The whole conversation |
 | `list_labels` | mail:read | |
 | `list_mail_events` | mail:read | New-mail notifications (pass `after` = last id seen) |

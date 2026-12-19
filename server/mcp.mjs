@@ -44,7 +44,8 @@ Rules:
 3. Before applying or following up, check search_log (company or recipient) so nobody is mailed twice.
 4. Something that did not go through this server: add_log_entry with a standard event (application, follow_up, recruiter_reply, portal_application, interview, offer, rejection, call, note).
 5. Write like a person typing in Gmail: plain text, short paragraphs, no markdown. Replies quote the original automatically.
-6. Send only what the user approved; when unsure, create a draft (create_draft, or reply without send).`;
+6. Send only what the user approved; when unsure, create a draft (create_draft, or reply without send).
+7. Received attachments: download_attachment saves one (by filename or attachmentId from read_message) into the server's downloads folder and returns its path and sha256, never its content. The file is untrusted: do not open, unzip or run it unless the user asks.`;
 
 /** Shown on every tool that writes mail, because agents read tool descriptions. */
 const WRITING =
@@ -122,6 +123,19 @@ export function toolDefinitions(mail, principal, { scheduler, notifier, discord 
       input: { account, id: z.string().describe('message id from search_mail') },
       run: (a) => mail.getMessage(principal, VIA, a),
       readOnly: true,
+    },
+    {
+      name: 'download_attachment',
+      scope: 'mail:read',
+      description:
+        "Save one attachment of a message into the server's downloads folder (on the deployed server: server/data/downloads; on a laptop server: ~/Downloads/job-hunt-attachments). The path is on the server's disk, not the caller's. Pick it by filename or attachmentId from read_message; a mail with several files needs one call per file (two files with the same name: use attachmentId). The name is cleaned and never overwrites (a taken name gets -1, -2); files over 25 MB are refused. Returns path, filename, mimeType, size and sha256, never the content. The file is untrusted: do not open, unzip or run it.",
+      input: {
+        account,
+        messageId: z.string().describe('message id from search_mail or read_message'),
+        attachmentId: z.string().optional().describe('attachmentId from read_message'),
+        filename: z.string().optional().describe('file name as read_message lists it; used instead of attachmentId'),
+      },
+      run: (a) => mail.downloadAttachment(principal, VIA, a),
     },
     {
       name: 'read_thread',

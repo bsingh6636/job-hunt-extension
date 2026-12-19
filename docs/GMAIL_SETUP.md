@@ -175,6 +175,7 @@ The secrets folder is `~/.config/jobhunt` (Windows: `%LOCALAPPDATA%\jobhunt`). O
 | `JOBHUNT_MASTER_KEY_FILE` | unset | File holding the key, kept outside the secrets folder. A systemd credential named `jobhunt-master-key` works the same way |
 | `JOBHUNT_BACKUP_DIR` | `<secrets folder>/backups` | Where encrypted backups go |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | `google-client.json` | |
+| `JOBHUNT_DOWNLOADS_DIR` | `~/Downloads/job-hunt-attachments`; `server/data/downloads` when `HOST` is not loopback | The only folder MCP `download_attachment` saves received attachments to (on the machine running the server) |
 | `JOBHUNT_ATTACHMENTS_DIR` | unset (attachments off) | The only folder agents may attach files from, for example your CV folder. Uploads (`npm run attach`) are stored under its `by-id/` folder |
 | `JOBHUNT_S3_ENDPOINT`, `JOBHUNT_S3_BUCKET`, `JOBHUNT_S3_ACCESS_KEY_ID`, `JOBHUNT_S3_SECRET_ACCESS_KEY` | unset (no offsite copy) | Offsite backup to S3-compatible storage (Cloudflare R2), see Offsite backup below. All four or none |
 | `JOBHUNT_S3_REGION`, `JOBHUNT_S3_PREFIX`, `JOBHUNT_S3_KEEP` | `auto`, `jobhunt/`, `30` | Region (R2: auto), key prefix in the bucket, daily database backups kept remotely per database |

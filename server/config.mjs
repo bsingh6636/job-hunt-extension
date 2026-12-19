@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { defaultDownloadsDir } from './downloads.mjs';
 
 /**
  * Every setting the server reads from the environment, in one place, so the
@@ -22,6 +23,8 @@ import { fileURLToPath } from 'node:url';
  *   JOBHUNT_EXTENSION_ORIGINS  comma list of browser origins allowed to call the API (chrome-extension://*)
  *   JOBHUNT_ALLOWED_HOSTS      extra Host header values to accept (DNS-rebinding guard)
  *   JOBHUNT_ATTACHMENTS_DIR    the only folder mail attachments may come from (unset = attachments off)
+ *   JOBHUNT_DOWNLOADS_DIR      the only folder download_attachment saves received attachments to (~/Downloads/job-hunt-attachments;
+ *                              on a server with a non-loopback HOST: server/data/downloads, the persisted volume)
  *   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET   else google-client.json in the secrets dir
  *
  * `npm run server` also reads a git-ignored .env in the repo root (--env-file-if-exists), so
@@ -86,6 +89,8 @@ export function loadConfig(env = process.env) {
     extensionOrigins: env.JOBHUNT_EXTENSION_ORIGINS ? list(env.JOBHUNT_EXTENSION_ORIGINS) : ['chrome-extension://*'],
     allowedHosts: [...new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`, publicHost, ...list(env.JOBHUNT_ALLOWED_HOSTS)])],
     attachmentsDir: env.JOBHUNT_ATTACHMENTS_DIR ? path.resolve(env.JOBHUNT_ATTACHMENTS_DIR) : undefined,
+    // On a server (non-loopback HOST) only server/data is a persisted volume, so downloads go there.
+    downloadsDir: env.JOBHUNT_DOWNLOADS_DIR || LOOPBACK.has(host) ? defaultDownloadsDir(env) : path.join(dataDir, 'downloads'),
     webDir: path.join(here, 'web'),
     google: loadGoogleClient(env, secretsDir),
     googleRedirectUri: `${publicUrl}/auth/google/callback`,
