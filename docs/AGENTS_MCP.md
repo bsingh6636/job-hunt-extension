@@ -19,7 +19,7 @@ The agent sees only the tools its key allows:
 | Tool | Scope | Purpose |
 | --- | --- | --- |
 | `list_accounts` | mail:read | Accounts this key may use, with status |
-| (on connect) | | The server's MCP `instructions` give every agent the rules: attach by id via `npm run attach`, log with `log` in the same call, check `search_log` before mailing, `add_log_entry` for anything outside the server, plain text, draft when unsure |
+| (on connect) | | The server's MCP `instructions` give every agent the rules: attach by id via `npm run attach`, log with `log` in the same call, check `search_log` before mailing, `add_log_entry` for anything outside the server, plain text, draft when unsure, reminders only when the user asks or agrees |
 | `list_attachments` | mail:read | Uploaded files (resumes): id `att_...`, name, size, pages, details (label, library path, category, skills, tags, note), how often sent and to whom last |
 | `search_log` | mail:read | The job-search log (see below): did I apply to X, which resume went to Y |
 | `add_log_entry` | mail:draft | Log an event that did not go through the server (manual Gmail send, call, interview, rejection) |
@@ -45,6 +45,13 @@ The agent sees only the tools its key allows:
 | `list_notifications` | mail:read | What the server told you, by channel |
 | `send_discord_message` | discord:send | Post to your Discord channel (`content`, optional `username`, `silent`); see [Discord](#discord) |
 | `discord_status` | discord:send | Set up or not, webhook name, last error (never the URL) |
+| `create_reminder` | reminders | A reminder that nags on Discord until done; time in `dueAt` or inside `text`; see [Reminders](#reminders) |
+| `list_reminders` | reminders | Open (default), closed, all or chosen states; `q`, `dueBefore`, `limit` |
+| `get_reminder` | reminders | One reminder with state, next nag, nag count, last error |
+| `update_reminder` | reminders | Text, due time, priority, interval (`null` = stop nagging), repeat, links |
+| `snooze_reminder` | reminders | Quiet until `until` or for `minutes` |
+| `complete_reminder` | reminders | Done (`seen: true` = seen); a repeating one moves to its next time |
+| `cancel_reminder` | reminders | Cancel for good |
 
 Example prompts:
 
@@ -243,6 +250,35 @@ Agents and scripts can post to your Discord channel through the server. They use
 curl -X POST -H "Authorization: Bearer jh_YOUR_KEY" -H "content-type: application/json" \
   -d '{"content":"New React role at Acme: https://acme.com/jobs/42"}' \
   http://127.0.0.1:4777/api/discord/send
+```
+
+## Reminders
+
+Reminders nag you on Discord (one message with Done, Snooze and the other buttons, then a ping every N minutes) until you act; see README > Reminders and the Discord bot. Agents and scripts reach them with a key that has the `reminders` scope (it needs no mail scope): `npm run keys -- create planner --scopes reminders`. The MCP rules ask agents to set one only when you ask for it or agree, and to tell you the `schedule` line.
+
+| Method and path | Body or query | Scope |
+| --- | --- | --- |
+| `GET /api/reminders` | `?state=open\|closed\|all\|pending,nagging&q=&dueBefore=&limit=` | reminders |
+| `POST /api/reminders` | `{text, dueAt?, priority?, nagMinutes?, repeat?, links?}` | reminders |
+| `GET /api/reminders/:id` | | reminders |
+| `PATCH /api/reminders/:id` | `{text?, dueAt?, priority?, nagMinutes?, repeat?, links?}` | reminders |
+| `POST /api/reminders/:id/snooze` | `{minutes}` or `{until}` | reminders |
+| `POST /api/reminders/:id/done` | `{seen?}` | reminders |
+| `POST /api/reminders/:id/cancel` | | reminders |
+
+- **Time** (`dueAt`, `until`, `dueBefore`): an ISO time (`2026-12-23T10:00:00+05:30`; without an offset it is India time, a bare date is 09:00) or words: "tomorrow 10am", "in 2h", "fri 6pm", "22 dec 9:30", "tomorrow 9am every 20m". Words go through the fixed rules and, when words are left over ("next friday evening"), AI if it is set up. Leave `dueAt` out to put the time inside `text`, like `/remind`: `{"text": "call Rahul tomorrow 10am every 20m"}`.
+- **Answer**: `{reminder, readBy, note?}`. `reminder` has `id` (`rem_...`), `text`, `state` (pending, nagging, snoozed, quiet, done, seen, cancelled), `dueAt`, `due` ("Wed 23 Dec 10:00 IST"), `schedule` ("due Wed 23 Dec 10:00 IST · nag every 30m · high"), `nagMinutes`, `repeat`, `nextNagAt`, `nagCount`, `links`, `setBy` (the key name). `readBy` is `iso`, `rules` or `ai`; a `note` means the time was a guess, so check it with the user.
+- **priority**: critical (nags every 15 min, also in quiet hours 23:00-08:00 IST), high (1 h), normal (30 min, default), low (no nagging, digest only). `nagMinutes` 5-10080 overrides it; `null` = no nagging.
+- **repeat**: `{"unit": "hour" | "day" | "weekday" | "week", "every": 1}`; done or seen moves it to the next time.
+- **links**: up to 5 http(s) URLs, or `{url, label}`; shown as buttons with the domain, flagged when the label names another site.
+- Done, snooze, cancel on a closed reminder change nothing: `{changed: false, message}`. A reminder changed here also updates its Discord message.
+- Errors: 400 (bad time, text, links), 403 (no `reminders` scope), 404 (no such reminder), 409 (editing a closed one), 429 (300 open reminders already).
+- Every change is in the audit log (`reminder_create`, `reminder_update`, `reminder_snooze`, `reminder_done`, `reminder_seen`, `reminder_cancel`) with the key, also when it failed.
+
+```bash
+curl -X POST -H "Authorization: Bearer jh_YOUR_KEY" -H "content-type: application/json" \
+  -d '{"text":"Check the Acme portal","dueAt":"tomorrow 11am","priority":"high"}' \
+  http://127.0.0.1:4777/api/reminders
 ```
 
 ## New-mail notifications

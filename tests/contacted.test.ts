@@ -116,10 +116,10 @@ describe('contacted: index', () => {
 
   it('a message Gmail cannot return does not stop the others', async () => {
     const { secrets, index } = setup([{ id: 's2', threadId: 't2', labelIds: ['SENT'], internalDate: at(2), from: ME, to: HR }]);
-    await index.onNewMail(ME, [
+    await expect(index.onNewMail(ME, [
       { id: 'gone', threadId: 'tx', labelIds: ['SENT'] },
       { id: 's2', threadId: 't2', labelIds: ['SENT'] },
-    ]);
+    ])).rejects.toThrow('no message gone');
     expect(secrets.contacts.find({ emails: [HR] })).toHaveLength(1);
   });
 

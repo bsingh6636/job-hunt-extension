@@ -15,13 +15,15 @@
     "backup": "node --no-warnings=ExperimentalWarning server/backup-cli.mjs",
     "attach": "node server/attach-cli.mjs",
     "log": "node server/log-cli.mjs",
-    "discord": "node --no-warnings=ExperimentalWarning server/discord-cli.mjs",
+    "discord": "node --no-warnings=ExperimentalWarning --env-file-if-exists=.env server/discord-cli.mjs",
+    "ai": "node --no-warnings=ExperimentalWarning server/ai-cli.mjs",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.23.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

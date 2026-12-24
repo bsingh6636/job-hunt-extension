@@ -21,7 +21,23 @@ import { createHmac } from 'node:crypto';
  * The history position only moves forward after a check succeeds, and
  * (watch, account, message) is unique, so a failed check is retried without
  * duplicate notifications.
+ *
+ * Every added message is also handed to the consumers (contacts index, job
+ * log, scheduled mail, important-mail alerts). They read from a queue in
+ * SQLite (mail_queue), written in the same transaction that moves the history
+ * position, so a consumer that fails (Gmail hiccup, bug) never loses mail: its
+ * messages stay queued and are retried with backoff (1 min, doubling, at most
+ * an hour). A batch that fails is retried one message at a time at once, so one
+ * bad message does not hold back the rest. After MAX_ATTEMPTS a row is marked
+ * failed and kept (`npm run keys -- mail-queue retry` puts it back).
  */
+
+const MIN = 60_000;
+/** Messages handled per account per check. */
+const DRAIN_LIMIT = 200;
+export const MAX_ATTEMPTS = 20;
+/** Wait before try number `attempts + 1`: 1, 2, 4 ... minutes, at most an hour. */
+export const retryDelay = (attempts) => Math.min(60 * MIN, MIN * 2 ** Math.max(0, attempts - 1));
 
 const WEBHOOK_TIMEOUT_MS = 10_000;
 
@@ -47,13 +63,18 @@ export const signBody = (secret, body) => `sha256=${createHmac('sha256', secret)
  *   log?: (line: string) => void,
  *   onRun?: (result: { at: string, events: number, ok: string[], errors: Record<string, string>, skipped?: boolean }) => unknown,
  *   onNewMail?: (email: string, added: { id: string, threadId: string, labelIds: string[] }[]) => Promise<unknown>,
+ *   consumers?: Record<string, (email: string, added: { id: string, threadId: string, labelIds: string[] }[]) => Promise<unknown>>,
+ *   now?: () => Date,
  * }} deps
  *
- * `onNewMail` gets every message Gmail added since the last check (inbox and
- * sent), before the watches run; schedule.mjs uses it to stop follow-ups the
- * moment someone replies. Its errors are logged, never fatal to the check.
+ * `consumers` (by name) get every message Gmail added since the last check
+ * (inbox and sent) through the queue above; schedule.mjs uses it to stop
+ * follow-ups the moment someone replies. A consumer that throws is retried
+ * later for the messages it failed on; it must be safe to run twice for a
+ * message. `onNewMail` alone is the same as `consumers: { hook: onNewMail }`.
  */
-export function createWatcher({ secrets, gmail, fetch: fetchImpl = fetch, log = () => {}, onRun, onNewMail }) {
+export function createWatcher({ secrets, gmail, fetch: fetchImpl = fetch, log = () => {}, onRun, onNewMail, consumers = onNewMail ? { hook: onNewMail } : {}, now = () => new Date() }) {
+  const consumerNames = Object.keys(consumers);
   const subscribers = new Set();
   let timer;
   let running = false;
@@ -105,13 +126,6 @@ export function createWatcher({ secrets, gmail, fetch: fetchImpl = fetch, log = 
       secrets.accounts.setHistoryId(email, (await gmail.profile(email)).historyId);
       return 0;
     }
-    if (onNewMail && changes.added.length) {
-      try {
-        await onNewMail(email, changes.added);
-      } catch (err) {
-        log(`watch: ${email}: new-mail hook: ${err.message}`);
-      }
-    }
     const fresh = changes.added.filter((m) => m.labelIds.includes('INBOX'));
     let produced = 0;
     if (fresh.length && watches.length) {
@@ -143,8 +157,60 @@ export function createWatcher({ secrets, gmail, fetch: fetchImpl = fetch, log = 
         }
       }
     }
-    secrets.accounts.setHistoryId(email, changes.historyId);
+    // Queue for the consumers and move the history position together, then work the queue.
+    secrets.mailQueue.enqueueAndAdvance(email, changes.added, consumerNames, changes.historyId);
+    await drain(email);
     return produced;
+  }
+
+  /** Run the consumers over this account's queued messages; keep what failed for later. */
+  async function drain(email) {
+    if (!consumerNames.length) return { done: 0, retry: 0, failed: 0 };
+    const rows = secrets.mailQueue.due(email, now().toISOString(), DRAIN_LIMIT);
+    const out = { done: 0, retry: 0, failed: 0 };
+    if (!rows.length) return out;
+    const left = new Map(rows.map((r) => [r.messageId, new Set(r.pending.filter((n) => consumerNames.includes(n)))]));
+    const errors = new Map();
+    const asAdded = (r) => ({ id: r.messageId, threadId: r.threadId, labelIds: r.labelIds });
+    for (const name of consumerNames) {
+      const batch = rows.filter((r) => left.get(r.messageId)?.has(name));
+      if (!batch.length) continue;
+      try {
+        await consumers[name](email, batch.map(asAdded));
+        for (const r of batch) left.get(r.messageId).delete(name);
+      } catch (err) {
+        if (batch.length > 1) log(`watch: ${email}: ${name} failed on ${batch.length} messages (${err.message}); trying one by one`);
+        for (const r of batch) {
+          try {
+            if (batch.length > 1) {
+              await consumers[name](email, [asAdded(r)]);
+              left.get(r.messageId).delete(name);
+            } else throw err;
+          } catch (e) {
+            errors.set(r.messageId, `${name}: ${String(e.message ?? e).slice(0, 250)}`);
+          }
+        }
+      }
+    }
+    for (const r of rows) {
+      const pending = [...left.get(r.messageId)];
+      if (!pending.length) {
+        secrets.mailQueue.remove(email, r.messageId);
+        out.done++;
+        continue;
+      }
+      const attempts = r.attempts + 1;
+      const gaveUp = attempts >= MAX_ATTEMPTS;
+      secrets.mailQueue.progress(email, r.messageId, { pending, attempts, nextTryAt: new Date(now().getTime() + retryDelay(attempts)).toISOString(), lastError: errors.get(r.messageId) ?? null, state: gaveUp ? 'failed' : 'queued' });
+      if (gaveUp) {
+        out.failed++;
+        log(`watch: ${email}: message ${r.messageId} gave up after ${attempts} tries (${errors.get(r.messageId)}); kept in mail_queue as failed`);
+      } else {
+        out.retry++;
+        log(`watch: ${email}: message ${r.messageId} will be retried (${errors.get(r.messageId)})`);
+      }
+    }
+    return out;
   }
 
   async function checkAll() {
@@ -188,7 +254,9 @@ export function createWatcher({ secrets, gmail, fetch: fetchImpl = fetch, log = 
   return {
     checkAll,
     checkAccount,
-    status: () => ({ running, lastRun, subscribers: subscribers.size }),
+    status: () => ({ running, lastRun, subscribers: subscribers.size, queue: secrets.mailQueue.counts() }),
+    /** Work the queue of one account now (tests, CLI). */
+    drain,
     /** Live events; returns the unsubscribe function. */
     subscribe(fn) {
       subscribers.add(fn);

@@ -62,6 +62,10 @@ import { TelegramError } from './telegram.mjs';
  *     GET  /api/mail/notifications?channel&after&before&limit             notification history (schedule.mjs, alerts)
  *     POST /api/discord/send         {content,username?,silent?}   post to your Discord channel (scope discord:send)
  *     GET  /api/discord/status                            set up or not, webhook name (never the URL)
+ *     GET  /api/reminders?state&q&dueBefore&limit         reminders (scope reminders; state: open | closed | all | list)
+ *     POST /api/reminders            {text,dueAt?,priority?,nagMinutes?,repeat?,links?}   dueAt: ISO or words; or the time inside text
+ *     GET  /api/reminders/:id        PATCH /api/reminders/:id {text?,dueAt?,priority?,nagMinutes?,repeat?,links?}
+ *     POST /api/reminders/:id/snooze {minutes|until}   POST /api/reminders/:id/done {seen?}   POST /api/reminders/:id/cancel
  *     POST /mcp                                           MCP (see mcp.mjs)
  */
 
@@ -113,10 +117,14 @@ const publicWatch = (w, withSecret = false) => w && { ...w, webhookSecret: withS
  *   scheduler?: ReturnType<typeof import('./schedule.mjs').createScheduler>,
  *   notifier?: ReturnType<typeof import('./notify.mjs').createNotifier>,
  *   discord?: ReturnType<typeof import('./discord.mjs').createDiscord>,
+ *   discordBot?: ReturnType<typeof import('./discord-bot.mjs').createDiscordBot>,
+ *   ai?: ReturnType<typeof import('./ai.mjs').createAi>,
+ *   reminderApi?: ReturnType<typeof import('./reminder-api.mjs').createReminderApi>,
+ *   assistant?: { delivery: any, digests: any, reminders: any, jobLinks?: any },
  *   log?: (line: string) => void,
  * }} deps
  */
-export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contacts, watcher, mcp, telegram, alerts, backups, scheduler, notifier, discord, log = () => {} }) {
+export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contacts, watcher, mcp, telegram, alerts, backups, scheduler, notifier, discord, discordBot, ai, reminderApi, assistant, log = () => {} }) {
   const needPrincipal = (req) => {
     const p = auth.authenticate(req);
     if (!p) throw new HttpError(401, 'missing or unknown API key: send "Authorization: Bearer jh_..." (create keys in the dashboard at /app)');
@@ -191,6 +199,17 @@ export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contac
         channels: CHANNELS,
         scheduler: scheduler?.status() ?? null,
         discord: discord?.status() ?? null,
+        assistant: assistant
+          ? {
+              delivery: assistant.delivery.status(),
+              bot: discordBot?.status() ?? null,
+              reminders: secrets.reminders.counts(),
+              mailQueue: secrets.mailQueue.counts(),
+              mutes: secrets.mailMutes.list().length,
+              digest: assistant.digests.status(),
+              ai: ai?.status() ?? null,
+            }
+          : null,
       });
     }
 
@@ -240,6 +259,9 @@ export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contac
       }
       if (method === 'POST' && id === 'test') return send(res, 200, await discord.sendAs(p, 'dashboard', { content: 'Test message from the Job Hunt server.', username: 'Job Hunt' }));
     }
+
+    if (section === 'discordbot' && method === 'GET' && !id && discordBot) return send(res, 200, discordBot.status());
+    if (section === 'ai' && method === 'GET' && !id && ai) return send(res, 200, ai.status());
 
     if (section === 'notify' && id === 'test' && method === 'POST' && notifier) {
       const body = (await readJson(req, { limit: 4096 })) ?? {};
@@ -350,10 +372,16 @@ export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contac
       if (method === 'GET') return send(res, 200, secrets.settings.get());
       if (method === 'PATCH') {
         const patch = (await readJson(req, { limit: 4096 })) ?? {};
+        if (patch.assistantWebhookTarget && patch.assistantWebhookTarget !== discord?.status().assistantTarget) {
+          throw new HttpError(400, 'The Discord webhook changed. Refresh Settings and check the channel before enabling assistant delivery.');
+        }
         if (patch.defaultSendCap !== undefined && !(Number.isInteger(patch.defaultSendCap) && patch.defaultSendCap >= 0)) throw new HttpError(400, 'defaultSendCap must be a whole number');
         if (patch.pollSeconds !== undefined && !(Number.isInteger(patch.pollSeconds) && (patch.pollSeconds === 0 || patch.pollSeconds >= 15))) throw new HttpError(400, 'pollSeconds: 0 (off) or at least 15');
-        for (const [name, max] of [['alertAfterFailures', 1000], ['alertStaleHours', 24 * 30], ['backupKeep', 365]]) {
+        for (const [name, max] of [['alertAfterFailures', 1000], ['alertStaleHours', 24 * 30], ['backupKeep', 365], ['aiDailyCap', 10000]]) {
           if (patch[name] !== undefined && !(Number.isInteger(patch[name]) && patch[name] >= 0 && patch[name] <= max)) throw new HttpError(400, `${name}: a whole number from 0 (off) to ${max}`);
+        }
+        for (const name of ['reminderQuietStart', 'reminderQuietEnd', 'digestMorningHour', 'digestEveningHour']) {
+          if (patch[name] !== undefined && !(Number.isInteger(patch[name]) && patch[name] >= 0 && patch[name] <= 23)) throw new HttpError(400, `${name}: a whole hour from 0 to 23 (India time)`);
         }
         const hours = { ...secrets.settings.get(), ...patch };
         if (patch.workStartHour !== undefined || patch.workEndHour !== undefined) {
@@ -472,6 +500,14 @@ export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contac
         }
         return true;
       }
+      if (pathname === '/discord/interactions' && method === 'POST' && discordBot) {
+        // Discord itself calls this (no API key): every request is signature-checked in discord-bot.mjs.
+        const raw = await readBody(req, { limit: 64 * 1024 });
+        const out = await discordBot.handleInteraction(raw, req.headers);
+        send(res, out.status, out.body);
+        out.after?.().catch((err) => log(`discord bot: ${err.message}`));
+        return true;
+      }
       if (pathname === '/mcp') {
         const p = needPrincipal(req);
         const body = method === 'POST' ? await readJson(req, { limit: BODY_LIMIT }) : undefined;
@@ -497,6 +533,24 @@ export function createRoutes({ config, secrets, auth, oauth, gmail, mail, contac
           return true;
         }
         throw new HttpError(404, 'not found');
+      }
+      if (parts[0] === 'api' && parts[1] === 'reminders') {
+        const p = needPrincipal(req);
+        if (!reminderApi) throw new HttpError(404, 'reminders are not available on this server');
+        const via = viaOf(p);
+        const [, , id, action] = parts;
+        const body = async () => (await readJson(req, { limit: 64 * 1024 })) ?? {};
+        if (!id && method === 'GET') {
+          const q = url.searchParams;
+          send(res, 200, await reminderApi.list(p, { state: q.get('state') ?? undefined, q: q.get('q') ?? undefined, dueBefore: q.get('dueBefore') ?? undefined, limit: num(q.get('limit')) }));
+        } else if (!id && method === 'POST') send(res, 201, await reminderApi.create(p, via, await body()));
+        else if (id && !action && method === 'GET') send(res, 200, reminderApi.get(p, id));
+        else if (id && !action && method === 'PATCH') send(res, 200, await reminderApi.update(p, via, { ...(await body()), id }));
+        else if (id && parts.length === 4 && method === 'POST' && action === 'snooze') send(res, 200, await reminderApi.snooze(p, via, { ...(await body()), id }));
+        else if (id && parts.length === 4 && method === 'POST' && action === 'done') send(res, 200, await reminderApi.complete(p, via, { ...(await body()), id }));
+        else if (id && parts.length === 4 && method === 'POST' && action === 'cancel') send(res, 200, await reminderApi.cancel(p, via, { id }));
+        else throw new HttpError(404, 'not found');
+        return true;
       }
       if (parts[0] === 'api' && parts[1] === 'mail') {
         await handleMail(req, res, method, parts, url);

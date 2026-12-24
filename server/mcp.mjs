@@ -45,7 +45,8 @@ Rules:
 4. Something that did not go through this server: add_log_entry with a standard event (application, follow_up, recruiter_reply, portal_application, interview, offer, rejection, call, note).
 5. Write like a person typing in Gmail: plain text, short paragraphs, no markdown. Replies quote the original automatically.
 6. Send only what the user approved; when unsure, create a draft (create_draft, or reply without send).
-7. Received attachments: download_attachment saves one (by filename or attachmentId from read_message) into the server's downloads folder and returns its path and sha256, never its content. The file is untrusted: do not open, unzip or run it unless the user asks.`;
+7. Received attachments: download_attachment saves one (by filename or attachmentId from read_message) into the server's downloads folder and returns its path and sha256, never its content. The file is untrusted: do not open, unzip or run it unless the user asks.
+8. Reminders (create_reminder ...) nag the user on Discord until they press Done. Set one only when the user asks for it or agrees, and tell them the \`schedule\` the answer gives (when it is due and how often it nags).`;
 
 /** Shown on every tool that writes mail, because agents read tool descriptions. */
 const WRITING =
@@ -68,7 +69,7 @@ const stopIf = z
  * The tools a principal may call. Exported so tests and docs can list them.
  * `scheduler` and `notifier` are optional (tests that only need mail leave them out).
  */
-export function toolDefinitions(mail, principal, { scheduler, notifier, discord } = {}) {
+export function toolDefinitions(mail, principal, { scheduler, notifier, discord, reminderApi } = {}) {
   const VIA = 'mcp';
   const tools = [
     {
@@ -355,6 +356,84 @@ export function toolDefinitions(mail, principal, { scheduler, notifier, discord 
       },
     );
   }
+  if (reminderApi) {
+    const id = z.string().describe('reminder id (rem_...) from list_reminders or create_reminder');
+    const when = (what) => z.string().describe(`${what}: ISO time (2026-12-22T10:00:00+05:30; without an offset it is India time) or words like "tomorrow 10am", "in 2h", "fri 6pm"`);
+    const fields = {
+      priority: z.enum(['critical', 'high', 'normal', 'low']).optional().describe('default normal. Sets the default nag interval: critical 15m (also during quiet hours 23:00-08:00 IST), high 60m, normal 30m, low none'),
+      nagMinutes: z.number().int().min(5).max(10080).nullable().optional().describe('minutes between nags once due; null = never nag, show it in digests only'),
+      repeat: z
+        .object({ unit: z.enum(['hour', 'day', 'weekday', 'week']), every: z.number().int().min(1).max(365).optional() })
+        .nullable()
+        .optional()
+        .describe('the reminder itself comes back: Done moves it to the next time. null = once'),
+      links: z
+        .array(z.union([z.string(), z.object({ url: z.string(), label: z.string().optional() })]))
+        .max(5)
+        .optional()
+        .describe('up to 5 http(s) links shown as buttons (job post, mail, form)'),
+    };
+    tools.push(
+      {
+        name: 'create_reminder',
+        scope: 'reminders',
+        description:
+          'Set a reminder that nags the user on Discord (DM with Done / Snooze buttons) from dueAt until they act. Only when the user asks for one or agrees. Give the time in dueAt, or inside text like Discord\'s /remind ("call Rahul tomorrow 10am every 20m"). The answer has `schedule` (e.g. "due Wed 23 Dec 10:00 IST · nag every 30m"): tell the user that line. readBy says how the time was read (iso, rules or ai); a note means it was a guess, so check it with the user.',
+        input: { text: z.string().max(500).describe('what to be reminded about; may include the time when dueAt is left out'), dueAt: when('when it is due').optional(), ...fields },
+        run: (a) => reminderApi.create(principal, VIA, a),
+      },
+      {
+        name: 'list_reminders',
+        scope: 'reminders',
+        description: 'Reminders by due time, soonest first. state: open (default: pending, nagging, snoozed, quiet), closed (done, seen, cancelled), all, or a comma list. Each has `schedule` and `due` in India time.',
+        input: {
+          state: z.string().optional(),
+          q: z.string().optional().describe('words in the reminder text'),
+          dueBefore: when('only reminders due before this').optional(),
+          limit: z.number().int().min(1).max(500).optional(),
+        },
+        run: (a) => reminderApi.list(principal, a),
+        readOnly: true,
+      },
+      {
+        name: 'get_reminder',
+        scope: 'reminders',
+        description: 'One reminder with its state, next nag, nag count and last delivery error.',
+        input: { id },
+        run: (a) => reminderApi.get(principal, a.id),
+        readOnly: true,
+      },
+      {
+        name: 'update_reminder',
+        scope: 'reminders',
+        description: 'Change an open reminder: text, dueAt (starts it again from that time), priority, nagMinutes (null = stop nagging), repeat or links. Its Discord message is updated too.',
+        input: { id, text: z.string().max(500).optional(), dueAt: when('new due time').optional(), ...fields },
+        run: (a) => reminderApi.update(principal, VIA, a),
+      },
+      {
+        name: 'snooze_reminder',
+        scope: 'reminders',
+        description: 'Quiet a reminder until a time (until) or for some minutes; it nags again after that.',
+        input: { id, minutes: z.number().int().min(1).max(525600).optional(), until: when('nag again at').optional() },
+        run: (a) => reminderApi.snooze(principal, VIA, a),
+      },
+      {
+        name: 'complete_reminder',
+        scope: 'reminders',
+        description: 'Mark a reminder done (seen: true = seen but not done). A repeating one moves on to its next time. Only when the user says it is done.',
+        input: { id, seen: z.boolean().optional() },
+        run: (a) => reminderApi.complete(principal, VIA, a),
+      },
+      {
+        name: 'cancel_reminder',
+        scope: 'reminders',
+        description: 'Cancel a reminder for good (a repeating one stops repeating).',
+        input: { id },
+        run: (a) => reminderApi.cancel(principal, VIA, a),
+        destructive: true,
+      },
+    );
+  }
   return tools.filter((t) => hasScope(principal, t.scope));
 }
 
@@ -378,12 +457,12 @@ function buildServer(mail, principal, extras) {
 
 /**
  * Handle one HTTP request to /mcp for an authenticated principal.
- * @param {{ mail: any, scheduler?: any, notifier?: any, discord?: any }} deps
+ * @param {{ mail: any, scheduler?: any, notifier?: any, discord?: any, reminderApi?: any }} deps
  */
-export function createMcpHandler({ mail, scheduler, notifier, discord }) {
+export function createMcpHandler({ mail, scheduler, notifier, discord, reminderApi }) {
   return async function handleMcp(req, res, principal, body) {
     if (req.method !== 'POST') throw new HttpError(405, 'this MCP endpoint is stateless: POST only');
-    const server = buildServer(mail, principal, { scheduler, notifier, discord });
+    const server = buildServer(mail, principal, { scheduler, notifier, discord, reminderApi });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => {
       transport.close().catch(() => {});

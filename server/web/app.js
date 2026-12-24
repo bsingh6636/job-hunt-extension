@@ -290,6 +290,10 @@ function renderSettings() {
   f.alertAfterFailures.value = s.alertAfterFailures;
   f.alertStaleHours.value = s.alertStaleHours;
   f.backupKeep.value = s.backupKeep;
+  const target = state.overview.discord?.assistantTarget;
+  f.assistantWebhook.disabled = !target;
+  f.assistantWebhook.value = target ?? '';
+  f.assistantWebhook.checked = Boolean(target && target === s.assistantWebhookTarget);
   f.followupSnap.checked = s.followupSnap;
   f.workStartHour.value = s.workStartHour;
   f.workEndHour.value = s.workEndHour;
@@ -305,8 +309,27 @@ function renderDiscord() {
     : 'Not set up.';
 }
 
+/** Read-only status of the Discord assistant: delivery, bot, reminders, mail queue, digests, AI. */
+function renderAssistant() {
+  const a = state.overview.assistant;
+  if (!a) return;
+  const d = a.delivery ?? {};
+  const r = a.reminders ?? {};
+  const q = a.mailQueue ?? {};
+  const lines = [
+    ['Delivery', d.via ? `by ${d.via === 'bot' ? 'the bot' : 'the webhook (text only, no buttons)'}; last delivered ${when(d.lastDeliveredAt)}${d.failuresInRow ? `; ${d.failuresInRow} failed in a row (last: ${d.lastError})` : ''}` : 'nothing can deliver yet: reminders wait (set up the bot or approve a webhook)', d.alerting ? 'bad' : d.via ? 'ok' : 'warn'],
+    ['Bot', a.bot?.configured ? `${a.bot.bot?.name ?? 'bot'} posting to ${a.bot.target}; last interaction ${when(a.bot.lastInteractionAt)}` : a.bot?.bot ? 'token saved, but DISCORD_APPLICATION_ID / DISCORD_PUBLIC_KEY missing: buttons will not work' : 'not set up', a.bot?.configured ? 'ok' : 'warn'],
+    ['Reminders', `${(r.pending ?? 0) + (r.nagging ?? 0) + (r.snoozed ?? 0)} active (${r.nagging ?? 0} nagging), ${r.quiet ?? 0} quiet`, 'ok'],
+    ['Mail queue', `${q.queued ?? 0} waiting, ${q.failed ?? 0} failed${q.failed ? ' (npm run keys -- mail-queue retry)' : ''}; ${a.mutes} muted sender(s)`, q.failed ? 'bad' : 'ok'],
+    ['Digests', `9:00 and 20:00 India time; last ${when(a.digest?.lastSlot)}`, 'ok'],
+    ['AI', a.ai ? (a.ai.configured ? `on (${a.ai.model}), ${(a.ai.today ?? []).reduce((n, u) => n + u.calls, 0)} calls today (cap ${a.ai.dailyCap})${a.ai.lastError ? `; last error: ${a.ai.lastError}` : ''}` : 'off: rules only') : 'not available', a.ai?.configured ? 'ok' : 'warn'],
+  ];
+  $('#assistant-status').replaceChildren(...lines.map(([k, v, tone]) => h('p', {}, h('span', { class: `badge ${tone}` }, k), ' ', v)));
+}
+
 function renderAlerts() {
   renderDiscord();
+  renderAssistant();
   const tg = state.overview.telegram;
   const al = state.overview.alerts;
   if (tg) {
@@ -612,6 +635,7 @@ $('#settings-form').addEventListener('submit', run(async (e) => {
     alertAfterFailures: Number(f.alertAfterFailures.value),
     alertStaleHours: Number(f.alertStaleHours.value),
     backupKeep: Number(f.backupKeep.value),
+    assistantWebhookTarget: f.assistantWebhook.checked ? f.assistantWebhook.value : '',
     followupSnap: f.followupSnap.checked,
     workStartHour: Number(f.workStartHour.value),
     workEndHour: Number(f.workEndHour.value),

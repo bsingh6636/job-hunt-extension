@@ -55,7 +55,7 @@ Lost the key? Run `npm run keys -- create admin2 --scopes admin`, then revoke th
 
 **API keys > New key**. Pick:
 
-- **Scopes**: `mail:read` (search, read, labels, notifications), `mail:draft` (drafts and draft replies), `mail:send` (send now; the daily cap applies), `mail:organize` (labels, read/unread, archive, trash), `jobs:read` / `jobs:write` (LinkedIn/WhatsApp posts, searches, applications: the Chrome extension needs both, pasted in its Settings > Storage), `discord:send` (post to your Discord channel, see AGENTS_MCP.md > Discord), `admin` (dashboard, and every other scope).
+- **Scopes**: `mail:read` (search, read, labels, notifications), `mail:draft` (drafts and draft replies), `mail:send` (send now; the daily cap applies), `mail:organize` (labels, read/unread, archive, trash), `jobs:read` / `jobs:write` (LinkedIn/WhatsApp posts, searches, applications: the Chrome extension needs both, pasted in its Settings > Storage), `discord:send` (post to your Discord channel, see AGENTS_MCP.md > Discord), `reminders` (reminders that nag you on Discord, see AGENTS_MCP.md > Reminders), `admin` (dashboard, and every other scope).
 - **Accounts**: all accounts, or only some.
 - **Daily send cap**: per key, per account, rolling 24 hours. Empty uses the default (Settings, 50). `0` means the key can never send.
 - **Only send to / never send to**: `@company.com` (domain and subdomains) or exact addresses.

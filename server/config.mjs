@@ -94,6 +94,9 @@ export function loadConfig(env = process.env) {
     webDir: path.join(here, 'web'),
     google: loadGoogleClient(env, secretsDir),
     googleRedirectUri: `${publicUrl}/auth/google/callback`,
+    // The Discord bot's application (Developer Portal > General Information). Neither is a secret:
+    // the public key only checks Discord's signatures. The bot token is sealed (npm run discord -- set-bot).
+    discord: { applicationId: env.DISCORD_APPLICATION_ID?.trim() || undefined, publicKey: env.DISCORD_PUBLIC_KEY?.trim() || undefined },
   };
 }
 

@@ -275,6 +275,7 @@
             <label class="field"><span>Alert after N hours with no successful check (0 = off)</span><input type="number" name="alertStaleHours" min="0"></label>
             <label class="field"><span>Daily backups to keep per database (0 = off)</span><input type="number" name="backupKeep" min="0"></label>
           </div>
+          <label class="field"><span><input type="checkbox" name="assistantWebhook"> Allow the saved Discord webhook to receive reminders, digests and private mail alerts when the bot is unavailable. Everyone in that channel can see email excerpts and links.</span></label>
           <label class="field" style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="followupSnap"> <span style="margin:0;font-size:14px;color:var(--text)">Send follow-ups only Monday to Friday in working hours (server time)</span></label>
           <div class="row">
             <label class="field"><span>Working hours start (0-23)</span><input type="number" name="workStartHour" min="0" max="23"></label>
@@ -319,6 +320,12 @@
           <button type="button" id="dc-test">Send test message</button>
           <button type="button" id="dc-remove">Remove</button>
         </form>
+      </section>
+
+      <section class="card">
+        <h2>Discord assistant</h2>
+        <p class="hint">Reminders and important-mail alerts that nag in Discord until you act (docs/plans/discord-bot). Set up from the server's terminal: <code>npm run discord -- set-bot</code>, <code>npm run discord -- commands</code>, optional <code>npm run ai -- set</code>.</p>
+        <div id="assistant-status"></div>
       </section>
 
       <section class="card">

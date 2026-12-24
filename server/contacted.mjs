@@ -99,14 +99,17 @@ export function createContactIndex({ secrets, gmail, log = () => {}, now = () =>
       const todo = added.filter((m) => worthIndexing(m.labelIds) && !secrets.contacts.seen(account, m.id));
       if (!todo.length) return;
       const selfSet = self();
+      let failure;
       await mapLimit(todo, 3, async (m) => {
         try {
           await indexMessage(account, m.id, selfSet);
         } catch (err) {
-          // One unreadable message must not stop the rest; it is picked up by a later backfill or live check.
+          // Finish every worker before the queue retries individually. Seen IDs are skipped.
+          failure ??= err;
           log(`contacted: ${account}: ${m.id}: ${err.message}`);
         }
       });
+      if (failure) throw failure;
     },
 
     /**

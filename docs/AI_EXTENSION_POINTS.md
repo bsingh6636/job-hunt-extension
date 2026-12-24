@@ -4,6 +4,13 @@ Each hook is a plain async function with a no-op default, so wiring a model in i
 
 **Mail for agents (built).** AI agents can already read, draft, reply to, organize and send Gmail through the local server's Gmail broker: MCP at `http://127.0.0.1:4777/mcp` or REST `/api/mail/*`, each agent with its own scoped API key, plus new-mail notifications (event feed, SSE stream, webhooks) for automations. Start agents with `mail:read` + `mail:draft` so a person sends. See `AGENTS_MCP.md` and `GMAIL_SETUP.md`. Natural next hook: `draftOutreach` (below) creating a Gmail draft via `POST /api/mail/drafts`.
 
+**Server AI (built, 2026-12-22).** `server/ai.mjs` is the one place the server calls a model: `ai.json({ purpose, instructions, data, schema })` asks Claude Haiku 5.5 (`claude-haiku-5-5`) for JSON matching a schema, through the Anthropic SDK. Rules for every caller:
+
+- Fixed rules first; AI only for what they cannot settle, and the feature must keep working when `ai.json` throws `AiUnavailable` (no key, daily cap `aiDailyCap` reached, network, refusal, unusable answer).
+- Untrusted text (mail, typed reminders) goes in `data`; it is wrapped in `<data>` tags and the system prompt says it is data, never instructions. Validate the answer again before acting on it; AI output never triggers a send.
+- Pass a short `purpose` (`remind`, `mail`, `draft`): usage is counted per day and purpose in `ai_usage` (`npm run ai -- status`).
+- Used by: `/remind` text and MCP/REST reminder times (`server/remind-parse.mjs`, `remind`); important-mail decisions for mail no job rule matched, plus summary, deadline, next step, company and role (`server/mail-alerts.mjs`, `mail`; cleaned text only, cannot drop a rule match); Draft reply text (`mail-alerts.mjs`, `draft`; saved only as a Gmail draft by a caller that has only `mail:draft`).
+
 ## 1. Semantic field matching (exists as a stub)
 
 `src/content/autofill/ai/semanticMatch.ts`

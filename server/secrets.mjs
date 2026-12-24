@@ -35,10 +35,34 @@ export const DEFAULT_BROKER_SETTINGS = {
   /** schedule.mjs: working hours, server local time, Monday to Friday. */
   workStartHour: 10,
   workEndHour: 18,
+  /** reminders.mjs: hold nags during quiet hours (India time, 0-23; the window may cross midnight). Critical reminders ignore it. */
+  reminderQuietHours: true,
+  reminderQuietStart: 23,
+  reminderQuietEnd: 8,
+  /** ai.mjs: AI calls (all purposes) per India-time day. Over the cap the server works on rules alone. 0 turns AI off. */
+  aiDailyCap: 300,
+  /** mail-alerts.mjs: important new mail becomes a reminder that nags in Discord. */
+  mailAlerts: true,
+  /** Only this approved webhook/channel pair may receive assistant messages. */
+  assistantWebhookTarget: '',
+  /** delivery.mjs: a digest of open, overdue and quiet reminders in Discord at these India-time hours (skipped when nothing is open). */
+  reminderDigests: true,
+  digestMorningHour: 9,
+  digestEveningHour: 20,
 };
 
 /** Columns of scheduled_mail that schedule.mjs may change with scheduled.update(). */
 const SCHEDULED_COLUMNS = ['status', 'reason', 'attempts', 'last_error', 'due_at', 'send_at', 'sent_message_id', 'sent_at', 'thread_id', 'reply_to_message_id'];
+
+/** Reminder states that are still open (nagging, waiting, paused or quiet). */
+export const REMINDER_OPEN_STATES = ['pending', 'nagging', 'snoozed', 'quiet'];
+
+/** Fields reminders.mjs may change with reminders.update(), and their columns. */
+const REMINDER_COLUMNS = {
+  text: 'text', priority: 'priority', state: 'state', dueAt: 'due_at', repeat: 'repeat', nagMinutes: 'nag_minutes',
+  nextNagAt: 'next_nag_at', snoozedUntil: 'snoozed_until', nagCount: 'nag_count', lastNagAt: 'last_nag_at', links: 'links',
+  discordMessageId: 'discord_message_id', discordPingId: 'discord_ping_id', discordChannelId: 'discord_channel_id', lastError: 'last_error', closedAt: 'closed_at',
+};
 
 /** Notifications older than this are pruned. The scheduled-mail log is kept. */
 const NOTIFICATION_KEEP_DAYS = 180;
@@ -51,6 +75,34 @@ const json = (v) => (v === undefined || v === null ? null : JSON.stringify(v));
 const parseJson = (s, fallback) => (s === null || s === undefined ? fallback : JSON.parse(s));
 /** For LIKE patterns with ESCAPE '\'. */
 const likeEscape = (s) => String(s).replace(/[\\%_]/g, (c) => `\\${c}`);
+
+/** A reminders row in camelCase, JSON columns parsed. */
+const toReminder = (r) =>
+  r && {
+    id: r.id, text: r.text, priority: r.priority, state: r.state, dueAt: r.due_at, repeat: parseJson(r.repeat, null),
+    nagMinutes: r.nag_minutes, nextNagAt: r.next_nag_at, snoozedUntil: r.snoozed_until, nagCount: r.nag_count, lastNagAt: r.last_nag_at,
+    links: parseJson(r.links, []), source: r.source, sourceRef: r.source_ref, discordMessageId: r.discord_message_id, discordPingId: r.discord_ping_id, discordChannelId: r.discord_channel_id, lastError: r.last_error,
+    version: r.version, createdAt: r.created_at, updatedAt: r.updated_at, closedAt: r.closed_at,
+  };
+
+const toQueued = (r) =>
+  r && {
+    account: r.account, messageId: r.message_id, threadId: r.thread_id, labelIds: parseJson(r.label_ids, []), pending: parseJson(r.pending, []),
+    state: r.state, attempts: r.attempts, nextTryAt: r.next_try_at, lastError: r.last_error, createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+
+const toJobLink = (r) =>
+  r && {
+    key: r.key, kind: r.kind, state: r.state, account: r.account, company: r.company, threadId: r.thread_id, recipients: parseJson(r.recipients, []),
+    since: r.since, deadline: r.deadline, reminderId: r.reminder_id, note: r.note, createdAt: r.created_at, closedAt: r.closed_at,
+  };
+
+const toTriage = (r) =>
+  r && {
+    account: r.account, messageId: r.message_id, threadId: r.thread_id, fromAddr: r.from_addr, fromName: r.from_name, subject: r.subject, receivedAt: r.received_at,
+    verdict: r.verdict, priority: r.priority, reason: r.reason, summary: r.summary, deadline: r.deadline, action: r.action, company: r.company, role: r.role, context: r.context,
+    links: parseJson(r.links, []), via: r.via, reminderId: r.reminder_id, createdAt: r.created_at,
+  };
 
 /**
  * @param {string} dbPath
@@ -261,7 +313,124 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       finished_at     TEXT,
       error           TEXT
     );
+    -- Reminders that nag in Discord until you act (reminders.mjs, docs/plans/discord-bot).
+    -- next_nag_at is the only thing the ticker reads: NULL means "send nothing" (closed,
+    -- quiet, or low priority). version goes up on every change, so a stale button press
+    -- or a second ticker cannot act on the same state twice.
+    CREATE TABLE IF NOT EXISTS reminders (
+      id            TEXT PRIMARY KEY,           -- rem_<hex>
+      text          TEXT NOT NULL,
+      priority      TEXT NOT NULL,              -- critical | high | normal | low
+      state         TEXT NOT NULL,              -- pending | nagging | snoozed | quiet | seen | done | cancelled
+      due_at        TEXT NOT NULL,              -- the current occurrence
+      repeat        TEXT,                       -- JSON {every, unit}, NULL = once
+      nag_minutes   INTEGER,                    -- NULL = digest only (low priority)
+      next_nag_at   TEXT,
+      snoozed_until TEXT,
+      nag_count     INTEGER NOT NULL DEFAULT 0, -- nags sent for the current occurrence
+      last_nag_at   TEXT,
+      links         TEXT,                       -- JSON [{url, label?}]
+      source        TEXT NOT NULL,              -- manual | discord | mcp | rest | mail | joblog
+      source_ref    TEXT,                       -- message id, log id, ...
+      discord_message_id TEXT,                  -- the reminder's main message (edited in place)
+      discord_ping_id    TEXT,                  -- the latest ping under it (deleted when the next one comes)
+      discord_channel_id TEXT,
+      last_error    TEXT,
+      version       INTEGER NOT NULL DEFAULT 1,
+      created_at    TEXT NOT NULL,
+      updated_at    TEXT NOT NULL,
+      closed_at     TEXT
+    );
+    CREATE INDEX IF NOT EXISTS reminders_next ON reminders(next_nag_at);
+    CREATE INDEX IF NOT EXISTS reminders_state ON reminders(state, due_at);
+    -- AI calls per India-time day and purpose (ai.mjs), for the daily cap and the dashboard.
+    CREATE TABLE IF NOT EXISTS ai_usage (
+      day           TEXT NOT NULL,              -- YYYY-MM-DD, India time
+      purpose       TEXT NOT NULL,              -- remind | mail | ...
+      calls         INTEGER NOT NULL DEFAULT 0,
+      errors        INTEGER NOT NULL DEFAULT 0,
+      input_tokens  INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (day, purpose)
+    );
+    -- New mail waiting for its consumers (watch.mjs). Written in the same transaction
+    -- that moves the account's Gmail history position, so no new message is lost when
+    -- a consumer fails: the row stays until every consumer named in pending has run.
+    CREATE TABLE IF NOT EXISTS mail_queue (
+      account     TEXT NOT NULL,
+      message_id  TEXT NOT NULL,
+      thread_id   TEXT,
+      label_ids   TEXT NOT NULL DEFAULT '[]',
+      pending     TEXT NOT NULL,                -- JSON list of consumer names still to run
+      state       TEXT NOT NULL DEFAULT 'queued', -- queued | failed (gave up; retry from the CLI)
+      attempts    INTEGER NOT NULL DEFAULT 0,
+      next_try_at TEXT NOT NULL,
+      last_error  TEXT,
+      created_at  TEXT NOT NULL,
+      updated_at  TEXT NOT NULL,
+      PRIMARY KEY (account, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS mail_queue_due ON mail_queue (state, next_try_at);
+    -- What the important-mail check (mail-alerts.mjs) decided for each new message.
+    CREATE TABLE IF NOT EXISTS mail_triage (
+      account     TEXT NOT NULL,
+      message_id  TEXT NOT NULL,
+      thread_id   TEXT,
+      from_addr   TEXT,
+      from_name   TEXT,
+      subject     TEXT,
+      received_at TEXT,
+      verdict     TEXT NOT NULL,                -- important | skip
+      priority    TEXT,
+      reason      TEXT,
+      summary     TEXT,
+      deadline    TEXT,
+      action      TEXT,
+      company     TEXT,
+      role        TEXT,
+      context     TEXT,                         -- "Acme · Backend Engineer · applied 3 days ago"
+      links       TEXT NOT NULL DEFAULT '[]',
+      via         TEXT NOT NULL,                -- rules | ai | rules+ai | none
+      reminder_id TEXT,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (account, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS mail_triage_reminder ON mail_triage (reminder_id);
+    -- Reminders made from the job-search log and mail alerts (job-links.mjs), and which
+    -- sources were already looked at (kind 'seen'), so nothing is made twice.
+    CREATE TABLE IF NOT EXISTS job_links (
+      key         TEXT PRIMARY KEY,             -- check:log:<id> | prep1:<source> | prep2:<source> | assess:<source> | seen:<source>
+      kind        TEXT NOT NULL,                -- check | prep | assessment | seen
+      state       TEXT NOT NULL DEFAULT 'open', -- open | closed
+      account     TEXT,
+      company     TEXT,
+      thread_id   TEXT,
+      recipients  TEXT NOT NULL DEFAULT '[]',
+      since       TEXT,                         -- check: when you applied
+      deadline    TEXT,                         -- assessment: the deadline (ISO)
+      reminder_id TEXT,
+      note        TEXT,
+      created_at  TEXT NOT NULL,
+      closed_at   TEXT
+    );
+    CREATE INDEX IF NOT EXISTS job_links_open ON job_links (kind, state);
+    -- Small facts the assistant keeps across restarts (last digest slot, last delivery).
+    CREATE TABLE IF NOT EXISTS assistant_state (
+      name       TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    -- Senders whose mail never alerts (Mute sender in Discord).
+    CREATE TABLE IF NOT EXISTS mail_mutes (
+      address    TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL
+    );
   `);
+  // Columns added after a table first shipped: add them to older databases.
+  for (const [table, column, type] of [['reminders', 'discord_ping_id', 'TEXT'], ['reminders', 'discord_channel_id', 'TEXT']]) {
+    const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+    if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
 
   const stmts = {
     accountList: db.prepare('SELECT * FROM gmail_accounts ORDER BY created_at'),
@@ -855,6 +1024,177 @@ export function createSecretStore(dbPath, { now = () => new Date() } = {}) {
       sendsSince(keyId, account, windowMs = 24 * 60 * 60 * 1000) {
         return stmts.sendsSince.get(keyId, account, iso(new Date(now().getTime() - windowMs)), ...SEND_ACTIONS).n;
       },
+    },
+
+    /** Reminders that nag until you act (reminders.mjs). */
+    reminders: {
+      /** @param {Record<string, unknown>} r camelCase fields of a new reminder (see reminders.mjs) */
+      add(r) {
+        const at = iso(now());
+        db.prepare(
+          `INSERT INTO reminders (id, text, priority, state, due_at, repeat, nag_minutes, next_nag_at, snoozed_until, links, source, source_ref, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(r.id, r.text, r.priority, r.state, r.dueAt, json(r.repeat), r.nagMinutes ?? null, r.nextNagAt ?? null, r.snoozedUntil ?? null, json(r.links?.length ? r.links : null), r.source, r.sourceRef ?? null, at, at);
+        return this.get(r.id);
+      },
+      get: (id) => toReminder(db.prepare('SELECT * FROM reminders WHERE id = ?').get(id)),
+      /** The newest reminder made from this source (e.g. 'mail', '<account>:<message id>'). */
+      bySource: (source, sourceRef) => toReminder(db.prepare('SELECT * FROM reminders WHERE source = ? AND source_ref = ? ORDER BY created_at DESC LIMIT 1').get(source, sourceRef)),
+      /** Reminders whose next nag time has come, oldest first. */
+      due: (nowIso, limit = 50) => db.prepare('SELECT * FROM reminders WHERE next_nag_at IS NOT NULL AND next_nag_at <= ? ORDER BY next_nag_at LIMIT ?').all(nowIso, limit).map(toReminder),
+      /**
+       * @param {{ states?: string[], limit?: number }} [f] newest due last; default: every open reminder
+       */
+      list({ states = REMINDER_OPEN_STATES, limit = 200 } = {}) {
+        const marks = states.map(() => '?').join(', ');
+        return db.prepare(`SELECT * FROM reminders WHERE state IN (${marks}) ORDER BY due_at LIMIT ?`).all(...states, limit).map(toReminder);
+      },
+      /**
+       * Change a reminder only if nobody changed it since `version` was read.
+       * Returns the new row, or undefined when the version moved on (the caller lost the race).
+       * @param {string} id
+       * @param {number} version
+       * @param {Record<string, unknown>} fields camelCase, from REMINDER_COLUMNS
+       */
+      update(id, version, fields) {
+        const cols = Object.keys(fields).map((k) => {
+          if (!(k in REMINDER_COLUMNS)) throw new Error(`reminders.update: unknown field ${k}`);
+          return REMINDER_COLUMNS[k];
+        });
+        const values = Object.entries(fields).map(([k, v]) => (k === 'repeat' || k === 'links' ? json(v) : v ?? null));
+        const sets = cols.map((c) => `${c} = ?`).join(', ');
+        const res = db.prepare(`UPDATE reminders SET ${sets}${sets ? ', ' : ''}version = version + 1, updated_at = ? WHERE id = ? AND version = ?`).run(...values, iso(now()), id, version);
+        return res.changes ? this.get(id) : undefined;
+      },
+      /**
+       * Record how a nag went (Discord message id, last error). Not part of the
+       * reminder's state, so no version check and no version bump: a button
+       * pressed while the nag was sending stays valid.
+       */
+      note(id, fields) {
+        const cols = { discordMessageId: 'discord_message_id', discordPingId: 'discord_ping_id', discordChannelId: 'discord_channel_id', lastError: 'last_error' };
+        for (const [k, col] of Object.entries(cols)) {
+          if (fields[k] !== undefined) db.prepare(`UPDATE reminders SET ${col} = ? WHERE id = ?`).run(fields[k], id);
+        }
+      },
+      counts() {
+        const out = {};
+        for (const r of db.prepare('SELECT state, COUNT(*) AS n FROM reminders GROUP BY state').all()) out[r.state] = r.n;
+        return out;
+      },
+    },
+
+    /** AI calls per India-time day (ai.mjs). */
+    aiUsage: {
+      add(day, purpose, { calls = 0, errors = 0, inputTokens = 0, outputTokens = 0 }) {
+        db.prepare(
+          `INSERT INTO ai_usage (day, purpose, calls, errors, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(day, purpose) DO UPDATE SET calls = calls + excluded.calls, errors = errors + excluded.errors,
+             input_tokens = input_tokens + excluded.input_tokens, output_tokens = output_tokens + excluded.output_tokens`,
+        ).run(day, purpose, calls, errors, inputTokens, outputTokens);
+      },
+      /** Rows of one day, by purpose. */
+      day: (day) => db.prepare('SELECT purpose, calls, errors, input_tokens AS inputTokens, output_tokens AS outputTokens FROM ai_usage WHERE day = ? ORDER BY purpose').all(day),
+    },
+
+    /** New mail waiting for its consumers (watch.mjs). */
+    mailQueue: {
+      /**
+       * Queue the messages Gmail added and move the history position, in one
+       * transaction: either both happen or neither. Returns how many were new.
+       * @param {string} account
+       * @param {{ id: string, threadId?: string, labelIds?: string[] }[]} added
+       * @param {string[]} consumers
+       * @param {string} historyId
+       */
+      enqueueAndAdvance(account, added, consumers, historyId) {
+        const at = iso(now());
+        const ins = db.prepare(`INSERT OR IGNORE INTO mail_queue (account, message_id, thread_id, label_ids, pending, next_try_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+        db.exec('BEGIN');
+        try {
+          let n = 0;
+          if (consumers.length) for (const m of added) n += Number(ins.run(account, m.id, m.threadId ?? null, JSON.stringify(m.labelIds ?? []), JSON.stringify(consumers), at, at, at).changes);
+          stmts.accountHistory.run(String(historyId), account);
+          db.exec('COMMIT');
+          return n;
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+      },
+      /** Queued rows whose time has come, oldest first. */
+      due: (account, nowIso, limit = 200) =>
+        db
+          .prepare(`SELECT * FROM mail_queue WHERE account = ? AND state = 'queued' AND next_try_at <= ? ORDER BY created_at, message_id LIMIT ?`)
+          .all(account, nowIso, limit)
+          .map(toQueued),
+      /** @param {string} account @param {string} messageId @param {{ pending: string[], attempts: number, nextTryAt: string, lastError: string | null, state?: string }} f */
+      progress(account, messageId, { pending, attempts, nextTryAt, lastError, state = 'queued' }) {
+        db.prepare('UPDATE mail_queue SET pending = ?, attempts = ?, next_try_at = ?, last_error = ?, state = ?, updated_at = ? WHERE account = ? AND message_id = ?').run(
+          JSON.stringify(pending), attempts, nextTryAt, lastError, state, iso(now()), account, messageId,
+        );
+      },
+      remove: (account, messageId) => db.prepare('DELETE FROM mail_queue WHERE account = ? AND message_id = ?').run(account, messageId).changes,
+      list: ({ state, limit = 100 } = {}) =>
+        (state ? db.prepare('SELECT * FROM mail_queue WHERE state = ? ORDER BY created_at DESC LIMIT ?').all(state, limit) : db.prepare('SELECT * FROM mail_queue ORDER BY created_at DESC LIMIT ?').all(limit)).map(toQueued),
+      counts: () => Object.fromEntries(db.prepare('SELECT state, COUNT(*) AS n FROM mail_queue GROUP BY state').all().map((r) => [r.state, r.n])),
+      /** Put rows that gave up back in the queue (after fixing the cause). Returns how many. */
+      retryFailed: () => db.prepare(`UPDATE mail_queue SET state = 'queued', attempts = 0, next_try_at = ?, updated_at = ? WHERE state = 'failed'`).run(iso(now()), iso(now())).changes,
+    },
+
+    /** The important-mail decision per message (mail-alerts.mjs); one row per message, so a retry never alerts twice. */
+    mailTriage: {
+      get: (account, messageId) => toTriage(db.prepare('SELECT * FROM mail_triage WHERE account = ? AND message_id = ?').get(account, messageId)),
+      /** Insert once; returns false when the message was decided before. */
+      add(t) {
+        return (
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO mail_triage (account, message_id, thread_id, from_addr, from_name, subject, received_at, verdict, priority, reason, summary, deadline, action, company, role, context, links, via, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(t.account, t.messageId, t.threadId ?? null, t.fromAddr ?? null, t.fromName ?? null, t.subject ?? null, t.receivedAt ?? null, t.verdict, t.priority ?? null, t.reason ?? null, t.summary ?? null, t.deadline ?? null, t.action ?? null, t.company ?? null, t.role ?? null, t.context ?? null, JSON.stringify(t.links ?? []), t.via, iso(now())).changes > 0
+        );
+      },
+      setReminder: (account, messageId, reminderId) => db.prepare('UPDATE mail_triage SET reminder_id = ? WHERE account = ? AND message_id = ?').run(reminderId, account, messageId),
+      byReminder: (reminderId) => toTriage(db.prepare('SELECT * FROM mail_triage WHERE reminder_id = ?').get(reminderId)),
+      list: ({ verdict, limit = 100 } = {}) =>
+        (verdict ? db.prepare('SELECT * FROM mail_triage WHERE verdict = ? ORDER BY created_at DESC LIMIT ?').all(verdict, limit) : db.prepare('SELECT * FROM mail_triage ORDER BY created_at DESC LIMIT ?').all(limit)).map(toTriage),
+      prune: (beforeIso) => db.prepare('DELETE FROM mail_triage WHERE created_at < ? AND reminder_id IS NULL').run(beforeIso).changes,
+    },
+
+    /** Reminders made from the job-search log and mail alerts (job-links.mjs). */
+    jobLinks: {
+      has: (key) => Boolean(db.prepare('SELECT 1 FROM job_links WHERE key = ?').get(key)),
+      /** Insert once; false when the key exists. */
+      add(l) {
+        return (
+          db
+            .prepare(`INSERT OR IGNORE INTO job_links (key, kind, state, account, company, thread_id, recipients, since, deadline, reminder_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(l.key, l.kind, l.state ?? (l.kind === 'seen' ? 'closed' : 'open'), l.account ?? null, l.company ?? null, l.threadId ?? null, JSON.stringify(l.recipients ?? []), l.since ?? null, l.deadline ?? null, l.reminderId ?? null, l.note ?? null, iso(now())).changes > 0
+        );
+      },
+      open: (kind) => db.prepare(`SELECT * FROM job_links WHERE kind = ? AND state = 'open' ORDER BY created_at`).all(kind).map(toJobLink),
+      close: (key, note) => db.prepare(`UPDATE job_links SET state = 'closed', closed_at = ?, note = COALESCE(?, note) WHERE key = ?`).run(iso(now()), note ?? null, key).changes > 0,
+      list: ({ limit = 100 } = {}) => db.prepare(`SELECT * FROM job_links WHERE kind != 'seen' ORDER BY created_at DESC LIMIT ?`).all(limit).map(toJobLink),
+    },
+
+    /** Small JSON values the assistant keeps across restarts (delivery.mjs). */
+    state: {
+      get: (name) => {
+        const r = db.prepare('SELECT value FROM assistant_state WHERE name = ?').get(name);
+        return r ? JSON.parse(r.value) : undefined;
+      },
+      set: (name, value) =>
+        db.prepare('INSERT INTO assistant_state (name, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at').run(name, JSON.stringify(value), iso(now())),
+    },
+
+    /** Senders muted from mail alerts (lower-case address). */
+    mailMutes: {
+      add: (address) => db.prepare('INSERT OR IGNORE INTO mail_mutes (address, created_at) VALUES (?, ?)').run(String(address).toLowerCase(), iso(now())).changes > 0,
+      remove: (address) => db.prepare('DELETE FROM mail_mutes WHERE address = ?').run(String(address).toLowerCase()).changes > 0,
+      has: (address) => Boolean(db.prepare('SELECT 1 FROM mail_mutes WHERE address = ?').get(String(address ?? '').toLowerCase())),
+      list: () => db.prepare('SELECT address, created_at AS createdAt FROM mail_mutes ORDER BY address').all(),
     },
 
     /** Sealed values by name. Callers seal and open (this store never sees the master key). */

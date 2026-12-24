@@ -98,7 +98,8 @@ export function createDiscord({ secrets, sealer, fetch: fetchImpl = fetch, now =
     /** Safe to show anywhere: no URL, no token. */
     status() {
       const c = load();
-      return { configured: Boolean(c), name: c?.name ?? null, channelId: c?.channelId ?? null, webhookId: c?.webhookId ?? null, lastSentAt, lastError };
+      const assistantTarget = c?.webhookId && c.channelId ? `${c.webhookId}:${c.channelId}` : null;
+      return { configured: Boolean(c), assistantTarget, name: c?.name ?? null, channelId: c?.channelId ?? null, webhookId: c?.webhookId ?? null, lastSentAt, lastError };
     },
 
     /** Save the webhook URL after checking with Discord that it exists. */
@@ -114,6 +115,7 @@ export function createDiscord({ secrets, sealer, fetch: fetchImpl = fetch, now =
     },
 
     clear() {
+      secrets.settings.set({ assistantWebhookTarget: '' });
       secrets.sealed.remove(SEALED_NAME);
       lastSentAt = null;
       lastError = null;

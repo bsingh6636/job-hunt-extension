@@ -209,7 +209,8 @@ export function createAppLog({ secrets }) {
         const reason = { replied: 'replied', you_wrote: 'you-wrote', bounced: 'bounced' }[entry.event] ?? d.reason ?? (entry.event === 'cancelled' ? 'by-you' : undefined);
         const extra = {
           sequenceId: entry.sequenceId,
-          step: row.step,
+          // A follow-up of a mail sent outside the scheduler is created on its step-0 anchor row: it is step 1.
+          step: entry.event === 'created' && d.kind === 'external' ? 1 : row.step,
           ...(event === 'scheduled' ? { sendAt: d.sendAt ?? d.dueAt ?? d.firstFollowUp ?? row.sendAt, kind: row.kind === 'followup' || d.kind === 'external' ? 'follow_up' : row.kind } : {}),
           ...(d.followUps?.length ? { followUps: d.followUps } : {}),
           ...(reason ? { reason } : {}),
