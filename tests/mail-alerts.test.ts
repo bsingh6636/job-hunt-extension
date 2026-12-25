@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AiUnavailable } from '../server/ai.mjs';
 import { createSealer } from '../server/crypto.mjs';
 import { createDiscordBot, renderReminder } from '../server/discord-bot.mjs';
-import { alertText, cleanMailText, createMailAlerts, mailLinks } from '../server/mail-alerts.mjs';
+import { alertText, cleanMailText, createMailAlerts, INVITE_WORDS, mailLinks } from '../server/mail-alerts.mjs';
 import { createReminders } from '../server/reminders.mjs';
 import { createSecretStore } from '../server/secrets.mjs';
 
@@ -25,7 +25,7 @@ afterEach(() => {
   for (const c of cleanups.splice(0).reverse()) c();
 });
 
-type Msg = { id: string; from: string; subject: string; text: string; html?: string; labelIds?: string[]; headers?: Record<string, string>; threadId?: string; snippet?: string };
+type Msg = { id: string; from: string; subject: string; text: string; html?: string; labelIds?: string[]; headers?: Record<string, string>; replyTo?: string; threadId?: string; snippet?: string };
 
 async function setup({ ai, enabled = true }: { ai?: any; enabled?: boolean } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'jobhunt-alerts-'));
@@ -134,6 +134,49 @@ describe('important mail', () => {
     expect(main.content.startsWith('📧 **Priya Shah: Re: Backend Engineer**')).toBe(true);
     const labels = main.components.flatMap((row: any) => row.components.map((b: any) => b.label));
     expect(labels).toEqual(expect.arrayContaining(['Done', 'Seen', 'Dismiss', 'Draft reply', 'Mute sender', 'Open in Gmail (mail.google.com)']));
+  });
+
+  it('an ATS invitation to apply alerts, by its words or by a Reply-To at a company in the log', async () => {
+    const env = await setup();
+    const from = 'Vepuri B <system@successfactors.com>';
+    env.deliver({ id: 'i1', from, subject: 'Acme | Invitation to Apply for Req ID - 1', text: 'This is an invitation for you to apply for Full Stack Developer.', labelIds: ['INBOX', 'CATEGORY_UPDATES'] });
+    env.deliver({ id: 'i2', from, replyTo: 'Vepuri B <v@acme.example>', subject: 'Full Stack Developer', text: 'Please create your profile.' });
+    env.deliver({ id: 'i3', from, replyTo: 'x@other.example', subject: 'Full Stack Developer', text: 'Please create your profile.' });
+    env.secrets.appLog.add({ at: '2026-12-19T05:00:00Z', event: 'application', company: 'Acme', account: ME, recipients: ['hr@acme.example'], origin: 'server' });
+    await env.run('i1', 'i2', 'i3');
+    expect(env.secrets.mailTriage.get(ME, 'i1')).toMatchObject({ verdict: 'important', reason: 'invitation to apply' });
+    expect(env.secrets.mailTriage.get(ME, 'i2')).toMatchObject({ verdict: 'important', company: 'Acme', reason: 'company from your job-search log (acme.example)' });
+    expect(env.secrets.mailTriage.get(ME, 'i3')).toMatchObject({ verdict: 'skip' });
+  });
+
+  it('knows the usual wordings of an invitation to apply, not job-board digests', () => {
+    for (const t of [
+      'HCLTech | Invitation to Apply for Req ID - 194178',
+      'This is an invitation for you to apply for Full Stack Developer 194178.',
+      'Invite to apply: Backend Engineer',
+      'We would like to invite you to apply for this role',
+      'You have been invited to apply',
+      "We'd love for you to apply",
+      'Job Invitation - Software Engineer',
+      'You can track the progress of your candidature',
+      'You have been referred for a position at Acme',
+      'Please complete your application for Backend Engineer',
+      'Apply for Requisition 4411',
+    ])
+      expect(INVITE_WORDS.test(t), t).toBe(true);
+    for (const t of ['Design Tokri is hiring: SDE 1', 'Job recommendations for you', "7 jobs that you haven't applied yet but others are applying", 'Apply now: 20 new jobs', 'Your credit card statement'])
+      expect(INVITE_WORDS.test(t), t).toBe(false);
+  });
+
+  it('links over 512 characters never become buttons (Discord would refuse the whole message)', () => {
+    const long = `https://track.example/apply?u=${'a'.repeat(600)}`;
+    expect(mailLinks({ html: `<a href="${long}">Apply</a><a href="https://acme.example/apply">Apply</a>`, text: '' })).toEqual([{ url: 'https://acme.example/apply', label: 'Apply' }]);
+    const r: any = { id: 'rem_1', text: 'x', source: 'mail', state: 'nagging', priority: 'normal', dueAt: new Date(T0).toISOString(), nextNagAt: null, nagMinutes: 30, links: [{ url: 'https://mail.google.com/a', label: 'Open in Gmail' }, { url: long }] };
+    expect(JSON.stringify(renderReminder(r))).not.toContain(long);
+    expect(JSON.stringify(renderReminder(r).components)).toContain('https://mail.google.com/a');
+    const own = renderReminder({ ...r, source: 'discord' });
+    expect(own.content).toContain(`<${long}>`);
+    expect(JSON.stringify(own.components)).not.toContain(long);
   });
 
   it('a retry never alerts twice', async () => {

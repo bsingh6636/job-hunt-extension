@@ -1,6 +1,6 @@
 # Plan: two-way Discord assistant (reminders and important mail that nag until you act)
 
-Started 2026-12-21 by Claude Opus 5.5 (Claude Code), requested by Ayush. Copied from the approved plan v3 and the decisions given with it. Status: **all six phases built (2026-12-21, 2026-12-22); not deployed yet; see "Going live" under phase 2.** Pace: **part by part** (chosen 2026-12-21): the agent stops after each phase for review.
+Started 2026-12-21 by Claude Opus 5.5 (Claude Code), requested by Ayush. Copied from the approved plan v3 and the decisions given with it. Status: **all six phases built (2026-12-21, 2026-12-22); deployed to the temp box 2026-12-25 (`be87ee8`); bot token, slash commands and Interactions URL still to do, see "Going live" under phase 2.** Pace: **part by part** (chosen 2026-12-21): the agent stops after each phase for review.
 
 ## Goal
 
@@ -150,3 +150,5 @@ As built (`server/delivery.mjs`):
 | 2026-12-22 | Ayush: "complete all one by one". Phase 4 built: mail queue (no lost mail), important-mail alerts with Draft reply and Mute sender; 18 new tests (314 total); not deployed. |
 | 2026-12-22 | Phase 5 built: Check <company>, interview prep, assessment deadlines; 9 new tests (323 total); not deployed. |
 | 2026-12-22 | Phase 6 built: 9:00 / 20:00 digests, delivery health with Telegram alert, dashboard card; 5 new tests (328 total). All six phases built; nothing deployed or committed. |
+| 2026-12-25 | Committed and deployed (`be87ee8`), Discord application id and public key set in the box's `env/jobhunt.env` (going-live step 1). Steps 2-5 still open. 331 tests pass. |
+| 2026-12-25 | Fixed after a missed HCLTech invitation: Reply-To and invitation-to-apply rules; links over 512 characters no longer make Discord refuse an alert. Not deployed. |

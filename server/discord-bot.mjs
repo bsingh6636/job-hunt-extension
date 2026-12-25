@@ -1,7 +1,7 @@
 import { createPublicKey, verify as verifySignature } from 'node:crypto';
 import { HttpError } from './http.mjs';
 import { parseRemind, plainParse } from './remind-parse.mjs';
-import { cleanLinks, domainOf, escapeMd, fmtIst, fmtMinutes, istAt, linkMismatch, PRIORITIES, scheduleLine } from './reminders.mjs';
+import { BUTTON_URL_MAX, cleanLinks, domainOf, escapeMd, fmtIst, fmtMinutes, istAt, linkMismatch, PRIORITIES, scheduleLine } from './reminders.mjs';
 
 /**
  * The two-way Discord bot (docs/plans/discord-bot, phase 2).
@@ -116,9 +116,9 @@ function stateLine(r) {
 
 const isOpen = (r) => ['pending', 'nagging', 'snoozed', 'quiet'].includes(r.state);
 
-/** Link buttons: http/https only (checked when saved), at most 5, labelled with their domain. */
+/** Link buttons: http/https only (checked when saved), at most 5, labelled with their domain. Too long for Discord = no button. */
 function linkRow(r) {
-  const links = (r.links ?? []).slice(0, 5);
+  const links = (r.links ?? []).filter((l) => l.url.length <= BUTTON_URL_MAX).slice(0, 5);
   if (!links.length) return [];
   return [
     {
@@ -143,6 +143,10 @@ export function renderReminder(r) {
   const lines = [`${mail ? '📧' : '⏰'} **${escapeMd(first)}**`, ...rest.map((l) => escapeMd(l)), scheduleLine(r), stateLine(r)];
   for (const l of r.links ?? []) {
     if (l.label && linkMismatch(l.label, l.url)) lines.push(`⚠ "${escapeMd(l.label)}" goes to ${domainOf(l.url)}: check before opening`);
+  }
+  // Your own link that is too long for a button is shown as text, while the message has room (2000 characters).
+  if (!mail) {
+    for (const l of r.links ?? []) if (l.url.length > BUTTON_URL_MAX && lines.join('\n').length + l.url.length < 1950) lines.push(`<${l.url}>`);
   }
   lines.push(`-# ${r.id}`);
   const k = `${r.id}:${dueKey(r)}`;

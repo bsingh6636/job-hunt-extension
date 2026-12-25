@@ -1,7 +1,7 @@
 import { AiUnavailable } from './ai.mjs';
 import { addressEmail, parseAddressList } from './gmail/mime.mjs';
 import { HttpError } from './http.mjs';
-import { cleanLinks, fmtIst, istParts } from './reminders.mjs';
+import { BUTTON_URL_MAX, cleanLinks, fmtIst, istParts } from './reminders.mjs';
 import { PUBLIC_DOMAINS, isAutoReply, isBounce } from './schedule.mjs';
 import { gmailLink } from './watch.mjs';
 
@@ -13,8 +13,9 @@ import { gmailLink } from './watch.mjs';
  *
  *   1. Skip: your own mail, muted senders, auto-replies and bounces.
  *   2. Fixed rules (job rules): a thread in the job-search log, a sender or
- *      company you mailed (log), someone you wrote to (contacts index), and
- *      interview / assessment / offer / application-status words. A no-reply
+ *      company you mailed (log), someone you wrote to (contacts index); the
+ *      Reply-To address counts too, since an ATS sends for the recruiter; and
+ *      interview / assessment / offer / application-status / invitation-to-apply words. A no-reply
  *      sender or a Promotions mail still counts when a job rule matches (words
  *      must then be in the subject).
  *   3. Obvious noise (Promotions, Social, Forums, no-reply, bulk) stops here.
@@ -37,6 +38,8 @@ const NOREPLY = /^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply|notificatio
 export const STEP_WORDS = /\b(interviews?|assessments?|coding (?:test|challenge|round)|online test|take[- ]home|assignment|hackerrank|hackerearth|codility|codesignal|testgorilla|mettl|offer letter|job offer|offer of employment|shortlisted|next round|technical round|hr round|final round|background (?:check|verification))\b/i;
 /** Words that mean news about an application. */
 export const STATUS_WORDS = /\b(your application|application (?:status|update|received)|we regret|unfortunately|not (?:be )?moving forward|other candidates|position has been filled|thank(?:s| you) for applying)\b/i;
+/** Words of a personal invitation to apply (often sent through an ATS address such as system@successfactors.com). */
+export const INVITE_WORDS = /\b(invit(?:ation|e) (?:for you )?to apply|(?:invit(?:e|es|ed|ing)|encourage|welcome|(?:would|['’]d) (?:like|love)(?: for)?) you to (?:apply|submit (?:your|an) application)|(?:been |are |were )?invited to apply|job invit(?:e|ation)|your candidature|(?:you have been|you['’]ve been|you were) referred|referred you (?:for|to)|(?:complete|finish|submit) your (?:job )?application|apply (?:for|to) (?:job )?req(?:uisition)?\b)/i;
 const BODY_MAX = 6000;
 const PRIORITY_ORDER = ['low', 'normal', 'high', 'critical'];
 const MIN = 60_000;
@@ -103,7 +106,8 @@ const decodeEntities = (s) =>
 /**
  * Links worth a button: anchors in the HTML (with their shown text, so a
  * mismatch between text and target can be flagged), else bare URLs in the
- * text. http/https only, no unsubscribe/social links, useful ones first.
+ * text. http/https only, no unsubscribe/social links, none too long for a
+ * Discord button (tracking links), useful ones first.
  */
 export function mailLinks({ html, text }, max = LINKS_FROM_MAIL) {
   const found = [];
@@ -113,6 +117,7 @@ export function mailLinks({ html, text }, max = LINKS_FROM_MAIL) {
     if (!/^https?:\/\//i.test(u) || seen.has(u) || SKIP_LINK.test(u) || SKIP_LINK.test(label ?? '')) return;
     try {
       const [clean] = cleanLinks([label ? { url: u, label } : u]);
+      if (clean.url.length > BUTTON_URL_MAX) return;
       seen.add(u);
       found.push(clean);
     } catch {
@@ -258,7 +263,10 @@ export function createMailAlerts({ secrets, gmail, mail, reminders, ai, enabled 
     const bulk = /^(bulk|list|junk)$/i.test(String(msg.headers?.precedence ?? '').trim());
     const noisy = labels.some((l) => NOISE_LABELS.includes(l)) || NOREPLY.test(local) || bulk;
 
-    const known = knownFrom(account, fromAddr, base.threadId);
+    let known = knownFrom(account, fromAddr, base.threadId);
+    // An ATS mails from its own address with the recruiter in Reply-To.
+    const replyAddr = safeEmail(msg.replyTo);
+    if (!known.reasons.length && replyAddr && replyAddr !== fromAddr && replyAddr !== account.toLowerCase()) known = knownFrom(account, replyAddr, base.threadId);
     const reasons = [...known.reasons];
     let priority = known.priority;
     const subject = msg.subject ?? '';
@@ -268,6 +276,9 @@ export function createMailAlerts({ secrets, gmail, mail, reminders, ai, enabled 
       priority = maxPriority(priority, STEP_WORDS.test(subject) ? 'high' : 'normal');
     } else if (STATUS_WORDS.test(subject) || (!noisy && STATUS_WORDS.test(body))) {
       reasons.push('news about an application');
+      priority = maxPriority(priority, 'normal');
+    } else if (INVITE_WORDS.test(subject) || (!noisy && INVITE_WORDS.test(body))) {
+      reasons.push('invitation to apply');
       priority = maxPriority(priority, 'normal');
     }
     const matched = reasons.length > 0;

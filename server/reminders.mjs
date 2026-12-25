@@ -51,6 +51,8 @@ const NAG_MAX = 7 * 24 * 60;
 const SNOOZE_MAX = 365 * DAY;
 const LINKS_MAX = 5;
 const LABEL_MAX = 80;
+/** Discord refuses a whole message when a link button's URL is longer than this. */
+export const BUTTON_URL_MAX = 512;
 const URL_MAX = 1000; // 5 links + text stay under discord.mjs's 8000-character cap
 const CLOSED = ['seen', 'done', 'cancelled'];
 
